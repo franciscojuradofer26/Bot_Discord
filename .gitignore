@@ -4,3 +4,7 @@
 ffmpeg.exe
 __pycache__
 *.db
+.bgutil
+.deno
+cookies.txt
+temp_cookies.txt

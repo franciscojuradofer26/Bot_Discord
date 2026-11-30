@@ -1,8 +1,10 @@
 import discord
 import random
 import os
-import re
-import json
+import io
+import time
+import subprocess
+import sys
 import urllib.request
 import asyncio
 import yt_dlp
@@ -12,11 +14,20 @@ import imageio_ffmpeg
 from discord.ext import commands, tasks
 from discord import app_commands
 
-import io
-import time
-import subprocess
-import sys
-from utilidades_yt import opciones_yt, opciones_yt_fallback, obtener_cadena_cookies
+from utilidades_yt import (
+    opciones_yt,
+    opciones_yt_fallback,
+    obtener_cadena_cookies,
+    cookies_activas,
+    marcar_cookies_invalidas,
+    limpiar_entrada_enlace,
+    obtener_video_id,
+    construir_url_youtube,
+    obtener_playlist_id_yt,
+    es_url_playlist_pura_yt,
+    normalizar_url_playlist_yt,
+    extraer_datos_spotify,
+)
 from keep_alive import actualizar_info
 from db import buscar_canciones
 
@@ -38,82 +49,76 @@ except Exception:
     pass
 
 
-def obtener_video_id(url_o_id: str) -> str | None:
-    """Extrae el ID de 11 caracteres de YouTube de cualquier formato de URL o texto plano."""
-    if not url_o_id:
-        return None
-    texto = url_o_id.strip()
-    if re.fullmatch(r'[\w-]{11}', texto):
-        return texto
-    patron = r'(?:v=|\/shorts\/|\/youtu\.be\/|youtu\.be\/|\/v\/|\/embed\/|\/live\/|[?&]v=)([\w-]{11})'
-    match = re.search(patron, texto)
-    if match:
-        return match.group(1)
-    return None
-
-
-def extraer_video_id(url_o_id: str) -> str:
-    """Función de compatibilidad que retorna el ID o un fragmento limpio."""
-    vid = obtener_video_id(url_o_id)
-    return vid if vid else (url_o_id[:100] if url_o_id else "")
-
-
 async def resolver_cancion(entrada: str) -> tuple[str, str | None]:
     """
-    Convierte cualquier tipo de entrada (enlace de YouTube, Spotify, ID o texto de búsqueda)
-    en una URL válida y reproducible por yt-dlp.
+    Convierte cualquier tipo de entrada (enlace de YouTube en cualquier formato, enlace de Spotify
+    incluyendo /intl-es/ o spotify.link, enlace de SoundCloud, ID o búsqueda de texto)
+    en una URL limpia y reproducible por yt-dlp.
     Retorna (url_para_ytdlp, titulo_sugerido_o_none).
     """
-    entrada = entrada.strip()
+    limpia = limpiar_entrada_enlace(entrada)
+    if not limpia:
+        raise ValueError("No se ha proporcionado ninguna canción o enlace.")
 
-    # 1. Enlace de Spotify: resolvemos el título mediante Spotify oEmbed (sin requerir credenciales complejas)
-    if 'open.spotify.com/track/' in entrada:
+    titulo_previo = None
+
+    # 1. Enlaces de Spotify (track individual -> obtener título + artista y buscar en YT Music)
+    if any(dom in limpia.lower() for dom in ('open.spotify.com', 'play.spotify.com', 'spotify.link', 'spoti.fi')):
+        datos_sp = await asyncio.to_thread(extraer_datos_spotify, limpia)
+        if datos_sp and datos_sp.get('tipo') == 'track':
+            limpia = datos_sp['consulta']
+            titulo_previo = datos_sp.get('titulo')
+        elif limpia.startswith(('http://', 'https://')):
+            raise ValueError("No se pudo leer ese enlace de Spotify. Verifica que la canción o lista sea pública.")
+
+    # 2. Enlace de YouTube (web, móvil, music, shorts, live, youtu.be) o ID de vídeo válido
+    url_yt = construir_url_youtube(limpia)
+    if url_yt:
+        return url_yt, titulo_previo
+
+    # 3. Otras URLs directas válidas (SoundCloud, Bandcamp, stream directo, etc.)
+    if limpia.startswith(('http://', 'https://')):
+        return limpia, titulo_previo
+
+    # 4. Búsqueda por texto:
+    # 4a. Comprobar coincidencia exacta en nuestra base de datos custom (PostgreSQL) sin bloquear
+    if not titulo_previo:
         try:
-            req = urllib.request.Request(
-                f'https://open.spotify.com/oembed?url={entrada}',
-                headers={'User-Agent': 'Mozilla/5.0'}
+            filas_db = await asyncio.wait_for(
+                asyncio.to_thread(buscar_canciones, limpia, 5),
+                timeout=1.2
             )
-            def _consultar_spotify():
-                with urllib.request.urlopen(req, timeout=3) as r:
-                    return json.loads(r.read().decode())
-            datos_spotify = await asyncio.to_thread(_consultar_spotify)
-            titulo_spotify = datos_spotify.get('title')
-            if titulo_spotify:
-                entrada = titulo_spotify
+            texto_min = limpia.lower()
+            for nombre_db, artista_db, enlace_db in filas_db:
+                combinado_db = f"{nombre_db} - {artista_db}".lower()
+                if texto_min == (nombre_db or '').lower() or texto_min == combinado_db:
+                    url_db = construir_url_youtube(enlace_db) or limpiar_entrada_enlace(enlace_db)
+                    if url_db:
+                        return url_db, f"{nombre_db} - {artista_db}"
+        except Exception:
+            pass
+
+    # 4b. Búsqueda rápida en YouTube Music (prioriza canciones de estudio oficiales completas)
+    for filtro in ("songs", "videos"):
+        try:
+            resultados_ytm = await asyncio.wait_for(
+                asyncio.to_thread(ytmusic.search, limpia, filter=filtro, limit=1),
+                timeout=3.5
+            )
+            if resultados_ytm and resultados_ytm[0].get('videoId'):
+                res = resultados_ytm[0]
+                url_resuelta = construir_url_youtube(res['videoId'])
+                if url_resuelta:
+                    artistas = res.get('artists') or [{'name': ''}]
+                    nombre = res.get('title', '')
+                    artista_nom = artistas[0].get('name', '')
+                    titulo_ytm = titulo_previo or f"{nombre} - {artista_nom}".strip(" -")
+                    return url_resuelta, titulo_ytm
         except Exception as e:
-            print(f"Aviso: no se pudo resolver enlace de Spotify por oEmbed: {e}")
+            print(f"Aviso: búsqueda en YT Music ({filtro}) falló ({e})")
 
-    # 2. Si ya es un ID de 11 caracteres directo
-    vid = obtener_video_id(entrada)
-    if vid and not entrada.startswith(('http://', 'https://')):
-        return f"https://www.youtube.com/watch?v={vid}", None
-
-    # 3. Si es una URL completa
-    if entrada.startswith(('http://', 'https://')):
-        # Si es de YouTube, limpiamos parámetros innecesarios dejando una URL canónica
-        if vid:
-            return f"https://www.youtube.com/watch?v={vid}", None
-        # Si es otro enlace directo (Soundcloud, audio web, etc.), lo dejamos pasar tal cual
-        return entrada, None
-
-    # 4. Si es texto de búsqueda (ej: "Bad Bunny Moscow Mule")
-    # Buscamos primero en YT Music (rápido y con la mejor versión oficial)
-    try:
-        def _buscar_ytm():
-            return ytmusic.search(entrada, filter="songs", limit=1)
-        resultados_ytm = await asyncio.to_thread(_buscar_ytm)
-        if resultados_ytm and resultados_ytm[0].get('videoId'):
-            video_id_ytm = resultados_ytm[0]['videoId']
-            artistas = resultados_ytm[0].get('artists') or [{'name': ''}]
-            nombre = resultados_ytm[0].get('title', '')
-            artista_nom = artistas[0].get('name', '')
-            titulo_completo = f"{nombre} - {artista_nom}".strip(" -")
-            return f"https://www.youtube.com/watch?v={video_id_ytm}", titulo_completo
-    except Exception as e:
-        print(f"Aviso: búsqueda en YT Music falló ({e}), recurriendo a ytsearch")
-
-    # Fallback si YT Music no devolvió resultados: búsqueda de yt-dlp
-    return f"ytsearch1:{entrada}", None
+    # 4c. Respaldo directo mediante ytsearch1 de yt-dlp
+    return f"ytsearch1:{limpia}", titulo_previo
 
 
 def crear_embed(info, titulo, cabecera):
@@ -129,17 +134,34 @@ def crear_embed(info, titulo, cabecera):
     return embed
 
 
-def obtener_url_stream(info):
-    """Extrae la URL de streaming directo del audio seleccionando el formato adecuado."""
+def obtener_stream_y_headers(info: dict) -> tuple[str | None, dict]:
+    """
+    Selecciona la mejor URL de streaming directo de audio junto con sus cabeceras HTTP exactas
+    (combinando cabeceras globales y específicas del formato como Referer o User-Agent).
+    """
     if not info:
-        return None
+        return None, {}
+
+    headers_base = dict(info.get('http_headers') or {})
+
     if info.get('url'):
-        return info['url']
+        return info['url'], headers_base
+
     formatos = info.get('formats') or []
+    # 1. Priorizar streams de audio HTTPS directos (no manifiestos HLS/m3u8)
+    for f in reversed(formatos):
+        proto = (f.get('protocol') or '').lower()
+        if f.get('acodec') != 'none' and f.get('url') and 'm3u8' not in proto:
+            headers_fmt = {**headers_base, **(f.get('http_headers') or {})}
+            return f['url'], headers_fmt
+
+    # 2. Aceptar cualquier formato con audio disponible
     for f in reversed(formatos):
         if f.get('acodec') != 'none' and f.get('url'):
-            return f['url']
-    return None
+            headers_fmt = {**headers_base, **(f.get('http_headers') or {})}
+            return f['url'], headers_fmt
+
+    return None, headers_base
 
 
 class FuenteAudioConLog(discord.FFmpegAudio):
@@ -161,7 +183,7 @@ class FuenteAudioConLog(discord.FFmpegAudio):
                     cabeceras.append(f"{k}: {v}")
 
         if not user_agent:
-            user_agent = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
+            user_agent = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
 
         args.extend(['-user_agent', user_agent])
 
@@ -213,12 +235,12 @@ class FuenteAudioConLog(discord.FFmpegAudio):
 
 
 def crear_fuente_audio(info):
-    url_stream = obtener_url_stream(info)
+    url_stream, headers_dict = obtener_stream_y_headers(info)
     if not url_stream:
         raise ValueError("No se pudo obtener el enlace de streaming de audio.")
 
-    headers_dict = info.get('http_headers', {})
-    cookie_str = obtener_cadena_cookies()
+    # Solo enviamos Cookie: a FFmpeg si la extracción se realizó efectivamente con sesión de cookies válida
+    cookie_str = obtener_cadena_cookies() if info.get('_usando_cookies') else ""
 
     return FuenteAudioConLog(
         url_stream,
@@ -228,30 +250,50 @@ def crear_fuente_audio(info):
     )
 
 
-async def extraer_info(url):
-    """Extrae los metadatos y stream de audio con yt-dlp, con estrategia optimizada y respaldo multicliente."""
+def _desempaquetar_entrada(datos: dict | None) -> dict | None:
+    if datos and 'entries' in datos:
+        entradas = [e for e in datos['entries'] if e]
+        if entradas:
+            return entradas[0]
+        return None
+    return datos
+
+
+async def extraer_info(url: str) -> dict:
+    """
+    Extrae metadatos y stream de audio con cascada resiliente de 3 niveles:
+    1. Con cookies + PO Token (si hay sesión de cookies válida).
+    2. Sin cookies + PO Token (si las cookies rotaron o no existen).
+    3. Clientes alternativos de emergencia sin cookies.
+    """
     def extraer():
-        try:
-            with yt_dlp.YoutubeDL(opciones_yt()) as ydl:
-                datos = ydl.extract_info(url, download=False)
-                if datos and 'entries' in datos:
-                    entradas = [e for e in datos['entries'] if e]
-                    if entradas:
-                        return entradas[0]
-                return datos
-        except Exception as e_primero:
-            print(f"⚠️ Aviso: Extracción principal falló ({e_primero}). Intentando estrategia de respaldo...")
+        intentos = []
+        if cookies_activas():
+            intentos.append(("autenticado", True, opciones_yt(usar_cookies=True)))
+        intentos.append(("pot_limpio", False, opciones_yt(usar_cookies=False)))
+        intentos.append(("emergencia", False, opciones_yt_fallback()))
+
+        errores = []
+        for nombre_modo, usa_cookies, opts in intentos:
             try:
-                with yt_dlp.YoutubeDL(opciones_yt_fallback()) as ydl:
-                    datos = ydl.extract_info(url, download=False)
-                    if datos and 'entries' in datos:
-                        entradas = [e for e in datos['entries'] if e]
-                        if entradas:
-                            return entradas[0]
-                    return datos
-            except Exception as e_segundo:
-                print(f"⚠️ Aviso: Extracción de respaldo también falló ({e_segundo})")
-                raise e_primero
+                with yt_dlp.YoutubeDL(opts) as ydl:
+                    datos = _desempaquetar_entrada(ydl.extract_info(url, download=False))
+                    if datos:
+                        datos['_usando_cookies'] = usa_cookies
+                        return datos
+            except Exception as e:
+                msg = str(e)
+                errores.append((nombre_modo, msg))
+                print(f"⚠️ Extracción modo '{nombre_modo}' falló ({msg[:180]})")
+                if usa_cookies and any(k in msg.lower() for k in ("page needs to be reloaded", "not a bot", "sign in")):
+                    marcar_cookies_invalidas("fallo en extracción autenticada")
+
+        # Si todos fallaron, lanzar el error más representativo (el de PO Token limpio)
+        for modo, msg in errores:
+            if modo == "pot_limpio":
+                raise RuntimeError(msg)
+        raise RuntimeError(errores[-1][1] if errores else "No se pudo extraer la información del audio.")
+
     return await asyncio.to_thread(extraer)
 
 
@@ -326,75 +368,186 @@ class Musica(commands.Cog):
             siguiente_cancion = self.colas[guild_id].pop(0)
             titulo = siguiente_cancion['titulo']
             try:
-                info = await extraer_info(siguiente_cancion['url'])
+                url_reproducible = siguiente_cancion.get('url')
+                if not url_reproducible and siguiente_cancion.get('busqueda'):
+                    url_reproducible, titulo_res = await resolver_cancion(siguiente_cancion['busqueda'])
+                    if titulo_res and not titulo:
+                        titulo = titulo_res
+
+                info = await extraer_info(url_reproducible)
                 fuente_audio = crear_fuente_audio(info)
                 vc.play(fuente_audio, after=self._al_terminar(guild_id, vc, canal_texto, fuente=fuente_audio))
-                
-                # Actualizamos estado web
+
                 actualizar_info(
                     cancion=titulo,
                     cola_longitud=len(self.colas.get(guild_id, [])),
                     en_voz=True
                 )
-                
+
                 await canal_texto.send(embed=crear_embed(info, titulo, "💿 Sonando ahora"), view=ReproductorView())
                 return
             except Exception as e:
                 error_msg = str(e)
                 print(f"Error extrayendo audio en cola ({titulo}): {error_msg}")
                 try:
-                    if "Sign in to confirm you're not a bot" in error_msg or "confirm you're not a bot" in error_msg:
+                    if "not a bot" in error_msg.lower() or "sign in to confirm" in error_msg.lower():
                         await canal_texto.send(
-                            "⚠️ **YouTube ha bloqueado la petición (Detección Anti-Bot en la nube).**\n"
-                            "Configura tus cookies de YouTube (`cookies.txt` o variable `YOUTUBE_COOKIES`) en Render para identificarte como usuario real."
+                            "⚠️ **YouTube ha bloqueado la petición en el servidor.**\n"
+                            "Renueva el archivo `cookies.txt` en Render exportándolo desde una ventana de incógnito recién cerrada."
                         )
                     else:
                         await canal_texto.send(f"⚠️ No he podido reproducir **{titulo}**, paso a la siguiente.")
                 except Exception:
                     pass
 
-        # Si ya no quedan canciones en la cola
         actualizar_info(cancion=None, cola_longitud=0, en_voz=vc.is_connected() if vc else False)
 
     async def sugerencias_canciones(self, interaction: discord.Interaction, current: str) -> list[app_commands.Choice[str]]:
         try:
-            if not current.strip():
+            consulta = current.strip()
+            if not consulta or consulta.startswith(('http://', 'https://')):
                 return []
-            opciones = []
 
-            # 1. Búsqueda en PostgreSQL (con reconexión automática)
-            filas_db = buscar_canciones(current, limite=10)
+            async def _buscar_db():
+                try:
+                    return await asyncio.wait_for(
+                        asyncio.to_thread(buscar_canciones, consulta, 10),
+                        timeout=1.2
+                    )
+                except Exception:
+                    return []
+
+            async def _buscar_ytm():
+                try:
+                    return await asyncio.wait_for(
+                        asyncio.to_thread(ytmusic.search, consulta, filter="songs", limit=20),
+                        timeout=1.5
+                    )
+                except Exception:
+                    return []
+
+            filas_db, resultados_yt = await asyncio.gather(_buscar_db(), _buscar_ytm())
+
+            opciones = []
+            urls_vistas = set()
+
+            # 1. Resultados prioritarios de PostgreSQL con URL canónica completa
             for fila in filas_db:
                 nombre_db, artista_db, enlace_db = fila
-                texto_visual = f"💾 {nombre_db} - {artista_db}"
-                id_limpia = extraer_video_id(enlace_db)
-                if id_limpia:
-                    opciones.append(app_commands.Choice(name=texto_visual[:100], value=id_limpia))
+                url_canonica = construir_url_youtube(enlace_db) or limpiar_entrada_enlace(enlace_db)
+                if url_canonica and len(url_canonica) <= 100 and url_canonica not in urls_vistas:
+                    urls_vistas.add(url_canonica)
+                    texto_visual = f"💾 {nombre_db} - {artista_db}"
+                    opciones.append(app_commands.Choice(name=texto_visual[:100], value=url_canonica))
 
-            if len(opciones) >= 25:
-                return opciones[:25]
-
-            # 2. Búsqueda en YouTube Music
-            try:
-                limite_restante = 25 - len(opciones)
-                resultados_yt = await asyncio.wait_for(
-                    asyncio.to_thread(ytmusic.search, current, filter="songs", limit=limite_restante),
-                    timeout=1.2
-                )
-                for res in resultados_yt:
+            # 2. Resultados en tiempo real de YouTube Music con URL canónica completa
+            for res in resultados_yt:
+                if len(opciones) >= 25:
+                    break
+                video_id_yt = res.get('videoId', '')
+                url_yt = construir_url_youtube(video_id_yt)
+                if url_yt and url_yt not in urls_vistas:
+                    urls_vistas.add(url_yt)
                     artistas = res.get('artists') or [{'name': 'Desconocido'}]
-                    texto_yt = f"🎵 {res['title']} - {artistas[0]['name']}"
-                    video_id_yt = res.get('videoId', '')
-                    if video_id_yt:
-                        opciones.append(app_commands.Choice(name=texto_yt[:100], value=str(video_id_yt)))
-            except asyncio.TimeoutError:
-                pass
-            except Exception as e:
-                print(f"⚠️ Error YT Music: {e}")
+                    texto_yt = f"🎵 {res.get('title', 'Canción')} - {artistas[0].get('name', 'Desconocido')}"
+                    opciones.append(app_commands.Choice(name=texto_yt[:100], value=url_yt))
 
             return opciones[:25]
         except Exception:
             return []
+
+    async def _cargar_playlist(self, interaction: discord.Interaction, enlace: str, al_principio: bool = False):
+        """Carga playlists tanto de YouTube como de Spotify (playlists y álbumes)."""
+        canal_voz = interaction.user.voice.channel
+        limpia = limpiar_entrada_enlace(enlace)
+        guild_id = interaction.guild.id
+        if guild_id not in self.colas:
+            self.colas[guild_id] = []
+
+        # Caso A: Playlist o Álbum de Spotify
+        if any(dom in limpia.lower() for dom in ('open.spotify.com', 'play.spotify.com', 'spotify.link', 'spoti.fi')):
+            datos_sp = await asyncio.to_thread(extraer_datos_spotify, limpia)
+            if not datos_sp or datos_sp.get('tipo') not in ('playlist', 'album') or not datos_sp.get('canciones'):
+                await interaction.followup.send("❌ No se pudo leer esa playlist o álbum de Spotify (asegúrate de que sea pública).")
+                return
+
+            nuevas = [
+                {'url': None, 'busqueda': p['consulta'], 'titulo': p['titulo']}
+                for p in datos_sp['canciones']
+            ]
+            if al_principio:
+                self.colas[guild_id] = nuevas + self.colas[guild_id]
+            else:
+                self.colas[guild_id].extend(nuevas)
+
+            actualizar_info(cola_longitud=len(self.colas[guild_id]), en_voz=True)
+            await interaction.followup.send(
+                f"📚 ¡Éxito! Se han añadido **{len(nuevas)}** canciones de Spotify (**{datos_sp['titulo']}**) a la cola."
+            )
+
+            vc = interaction.guild.voice_client
+            if not vc:
+                vc = await canal_voz.connect()
+            elif vc.channel != canal_voz:
+                await vc.move_to(canal_voz)
+            if vc and not vc.is_playing() and not vc.is_paused():
+                await self.reproducir_siguiente(guild_id, vc, interaction.channel)
+            return
+
+        # Caso B: Playlist o Mix de YouTube
+        url_pl = normalizar_url_playlist_yt(limpia)
+
+        def extraer_pl():
+            for usar_ck in ([True, False] if cookies_activas() else [False]):
+                try:
+                    opts = opciones_yt(usar_cookies=usar_ck, extract_flat='in_playlist', noplaylist=False)
+                    with yt_dlp.YoutubeDL(opts) as ydl:
+                        return ydl.extract_info(url_pl, download=False)
+                except Exception as e:
+                    if usar_ck:
+                        marcar_cookies_invalidas("fallo leyendo playlist")
+                    else:
+                        raise e
+
+        info = await asyncio.to_thread(extraer_pl)
+        if not info or 'entries' not in info:
+            await interaction.followup.send("❌ Eso no parece ser una playlist válida o accesible.")
+            return
+
+        canciones_raw = [c for c in info['entries'] if c]
+        nuevas = []
+        for c in canciones_raw:
+            url_item = (
+                construir_url_youtube(c.get('url') or '')
+                or construir_url_youtube(c.get('id') or '')
+            )
+            if not url_item and (c.get('url') or '').startswith(('http://', 'https://')):
+                url_item = c['url']
+            if url_item:
+                nuevas.append({
+                    'url': url_item,
+                    'titulo': c.get('title') or 'Canción de la playlist'
+                })
+
+        if not nuevas:
+            await interaction.followup.send("❌ La playlist está vacía o es privada.")
+            return
+
+        if al_principio:
+            self.colas[guild_id] = nuevas + self.colas[guild_id]
+        else:
+            self.colas[guild_id].extend(nuevas)
+
+        actualizar_info(cola_longitud=len(self.colas[guild_id]), en_voz=True)
+        await interaction.followup.send(f"📚 ¡Éxito! Se han añadido **{len(nuevas)}** canciones a la cola.")
+
+        vc = interaction.guild.voice_client
+        if not vc:
+            vc = await canal_voz.connect()
+        elif vc.channel != canal_voz:
+            await vc.move_to(canal_voz)
+        if vc and not vc.is_playing() and not vc.is_paused():
+            await self.reproducir_siguiente(guild_id, vc, interaction.channel)
 
     async def _reproducir_o_encolar(self, interaction: discord.Interaction, cancion: str, al_principio: bool):
         """Lógica común de /play y /playnext."""
@@ -404,8 +557,18 @@ class Musica(commands.Cog):
             return
 
         canal_voz = interaction.user.voice.channel
+        entrada_limpia = limpiar_entrada_enlace(cancion)
 
         try:
+            # Si pegaron directamente una playlist pura de YouTube o una playlist/álbum de Spotify en /play
+            es_spotify_lista = bool(
+                any(d in entrada_limpia.lower() for d in ('open.spotify.com', 'play.spotify.com'))
+                and any(seg in entrada_limpia.lower() for seg in ('/playlist/', '/album/'))
+            )
+            if es_url_playlist_pura_yt(entrada_limpia) or es_spotify_lista:
+                await self._cargar_playlist(interaction, entrada_limpia, al_principio=al_principio)
+                return
+
             vc = interaction.guild.voice_client
             if not vc:
                 vc = await canal_voz.connect()
@@ -413,23 +576,24 @@ class Musica(commands.Cog):
                 await vc.move_to(canal_voz)
 
             # Normalizamos y resolvemos la URL o búsqueda
-            url_reproducible, titulo_previo = await resolver_cancion(cancion)
+            url_reproducible, titulo_previo = await resolver_cancion(entrada_limpia)
             info = await extraer_info(url_reproducible)
             titulo = titulo_previo or info.get('title', 'Canción desconocida')
+            url_final_cola = construir_url_youtube(info.get('webpage_url') or '') or url_reproducible
 
             guild_id = interaction.guild.id
             if guild_id not in self.colas:
                 self.colas[guild_id] = []
 
             if vc.is_playing() or vc.is_paused():
-                entrada = {'url': url_reproducible, 'titulo': titulo}
+                entrada = {'url': url_final_cola, 'titulo': titulo}
                 if al_principio:
                     self.colas[guild_id].insert(0, entrada)
                     await interaction.followup.send(f"🚀 **Pase VIP:** Añadida a la cola para sonar **justo después** de la actual:\n**{titulo}**")
                 else:
                     self.colas[guild_id].append(entrada)
                     await interaction.followup.send(f"📝 Añadida a la cola: **{titulo}** (Posición: {len(self.colas[guild_id])})")
-                
+
                 actualizar_info(cola_longitud=len(self.colas[guild_id]), en_voz=True)
             else:
                 fuente_audio = crear_fuente_audio(info)
@@ -449,14 +613,13 @@ class Musica(commands.Cog):
             ])
             if es_bot_error:
                 await interaction.followup.send(
-                    "⚠️ **YouTube ha bloqueado la conexión desde el servidor (Detección Anti-Bot).**\n"
-                    "Los servidores de Render están en AWS y YouTube pide autenticación de usuario real.\n"
-                    "👉 **Solución:** Sube tus cookies de YouTube con la sesión iniciada en tu cuenta (`cookies.txt` o variable `YOUTUBE_COOKIES`) en Render."
+                    "⚠️ **YouTube ha bloqueado temporalmente la IP del servidor.**\n"
+                    "👉 **Solución definitiva:** Exporta `cookies.txt` desde una **ventana de incógnito** en YouTube (ciérrala nada más exportar para que las cookies no roten) y súbelo a Secret Files en Render."
                 )
             else:
                 await interaction.followup.send(f"❌ Ocurrió un error: {error_msg[:1800]}")
 
-    @app_commands.command(name="play", description="Busca y reproduce música de YT Music o enlace")
+    @app_commands.command(name="play", description="Busca y reproduce música de YT Music, YouTube, Spotify o SoundCloud")
     @app_commands.autocomplete(cancion=sugerencias_canciones)
     async def play(self, interaction: discord.Interaction, cancion: str):
         await self._reproducir_o_encolar(interaction, cancion, al_principio=False)
@@ -510,9 +673,8 @@ class Musica(commands.Cog):
                 duracion = res.get('duration_seconds') or 0
                 es_muy_larga = duracion > 600
 
-                video_id = res.get('videoId')
-                if video_id and not es_directo and not es_muy_larga:
-                    url_video = f"https://www.youtube.com/watch?v={video_id}"
+                url_video = construir_url_youtube(res.get('videoId') or '')
+                if url_video and not es_directo and not es_muy_larga:
                     artistas = res.get('artists') or [{'name': 'Desconocido'}]
                     titulo = f"{res['title']} - {artistas[0]['name']}"
                     self.colas[guild_id].append({'url': url_video, 'titulo': titulo})
@@ -523,6 +685,8 @@ class Musica(commands.Cog):
             vc = interaction.guild.voice_client
             if not vc:
                 vc = await canal_voz.connect()
+            elif vc.channel != canal_voz:
+                await vc.move_to(canal_voz)
             if vc and not vc.is_playing() and not vc.is_paused():
                 await self.reproducir_siguiente(guild_id, vc, interaction.channel)
 
@@ -530,50 +694,16 @@ class Musica(commands.Cog):
             print(f"Error en radio: {e}")
             await interaction.followup.send(f"❌ Ocurrió un error sintonizando la radio: {str(e)[:1800]}")
 
-    @app_commands.command(name="playlist", description="Carga una lista de reproducción entera de YouTube")
-    @app_commands.describe(enlace="El enlace de la playlist de YouTube")
+    @app_commands.command(name="playlist", description="Carga una lista de reproducción entera de YouTube o Spotify")
+    @app_commands.describe(enlace="El enlace de la playlist o álbum de YouTube / Spotify")
     async def playlist(self, interaction: discord.Interaction, enlace: str):
         await interaction.response.defer()
         if not interaction.user.voice:
             await interaction.followup.send("❌ ¡Tienes que meterte en un canal de voz primero!")
             return
 
-        canal_voz = interaction.user.voice.channel
-
         try:
-            def extraer_pl():
-                with yt_dlp.YoutubeDL(opciones_yt(extract_flat='in_playlist', noplaylist=False)) as ydl:
-                    return ydl.extract_info(enlace, download=False)
-
-            info = await asyncio.to_thread(extraer_pl)
-            if 'entries' not in info:
-                await interaction.followup.send("❌ Eso no parece ser una playlist válida.")
-                return
-
-            canciones = [c for c in info['entries'] if c]
-            if not canciones:
-                await interaction.followup.send("❌ La playlist está vacía o es privada.")
-                return
-
-            guild_id = interaction.guild.id
-            if guild_id not in self.colas:
-                self.colas[guild_id] = []
-
-            for cancion in canciones:
-                url_video = cancion.get('url') or cancion.get('id')
-                if url_video and not url_video.startswith('http'):
-                    url_video = f"https://www.youtube.com/watch?v={url_video}"
-                if url_video:
-                    self.colas[guild_id].append({'url': url_video, 'titulo': cancion.get('title', 'Canción de la playlist')})
-
-            await interaction.followup.send(f"📚 ¡Éxito! Se han añadido **{len(canciones)}** canciones a la cola.")
-
-            vc = interaction.guild.voice_client
-            if not vc:
-                vc = await canal_voz.connect()
-            if vc and not vc.is_playing() and not vc.is_paused():
-                await self.reproducir_siguiente(guild_id, vc, interaction.channel)
-
+            await self._cargar_playlist(interaction, enlace, al_principio=False)
         except Exception as e:
             print(f"Error en playlist: {e}")
             await interaction.followup.send(f"❌ Ocurrió un error leyendo la playlist: {str(e)[:1800]}")
