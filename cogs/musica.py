@@ -2,6 +2,7 @@ import discord
 import random
 import os
 import io
+import gc
 import time
 import subprocess
 import sys
@@ -20,6 +21,7 @@ from utilidades_yt import (
     obtener_cadena_cookies,
     cookies_activas,
     marcar_cookies_invalidas,
+    obtener_ram_mb,
     limpiar_entrada_enlace,
     obtener_video_id,
     construir_url_youtube,
@@ -30,12 +32,6 @@ from utilidades_yt import (
 )
 from keep_alive import actualizar_info
 from db import buscar_canciones
-
-if sys.stdout and hasattr(sys.stdout, 'reconfigure'):
-    try:
-        sys.stdout.reconfigure(encoding='utf-8', errors='replace')
-    except Exception:
-        pass
 
 load_dotenv()
 ytmusic = YTMusic()
@@ -51,10 +47,8 @@ except Exception:
 
 async def resolver_cancion(entrada: str) -> tuple[str, str | None]:
     """
-    Convierte cualquier tipo de entrada (enlace de YouTube en cualquier formato, enlace de Spotify
-    incluyendo /intl-es/ o spotify.link, enlace de SoundCloud, ID o búsqueda de texto)
+    Convierte cualquier entrada (enlace de YouTube, Spotify /intl-es/, SoundCloud, ID o búsqueda)
     en una URL limpia y reproducible por yt-dlp.
-    Retorna (url_para_ytdlp, titulo_sugerido_o_none).
     """
     limpia = limpiar_entrada_enlace(entrada)
     if not limpia:
@@ -62,7 +56,7 @@ async def resolver_cancion(entrada: str) -> tuple[str, str | None]:
 
     titulo_previo = None
 
-    # 1. Enlaces de Spotify (track individual -> obtener título + artista y buscar en YT Music)
+    # 1. Enlaces de Spotify
     if any(dom in limpia.lower() for dom in ('open.spotify.com', 'play.spotify.com', 'spotify.link', 'spoti.fi')):
         datos_sp = await asyncio.to_thread(extraer_datos_spotify, limpia)
         if datos_sp and datos_sp.get('tipo') == 'track':
@@ -71,17 +65,16 @@ async def resolver_cancion(entrada: str) -> tuple[str, str | None]:
         elif limpia.startswith(('http://', 'https://')):
             raise ValueError("No se pudo leer ese enlace de Spotify. Verifica que la canción o lista sea pública.")
 
-    # 2. Enlace de YouTube (web, móvil, music, shorts, live, youtu.be) o ID de vídeo válido
+    # 2. Enlace de YouTube o ID válido
     url_yt = construir_url_youtube(limpia)
     if url_yt:
         return url_yt, titulo_previo
 
-    # 3. Otras URLs directas válidas (SoundCloud, Bandcamp, stream directo, etc.)
+    # 3. Otras URLs directas válidas (SoundCloud, Bandcamp, etc.)
     if limpia.startswith(('http://', 'https://')):
         return limpia, titulo_previo
 
-    # 4. Búsqueda por texto:
-    # 4a. Comprobar coincidencia exacta en nuestra base de datos custom (PostgreSQL) sin bloquear
+    # 4a. Coincidencia exacta en PostgreSQL custom
     if not titulo_previo:
         try:
             filas_db = await asyncio.wait_for(
@@ -98,7 +91,7 @@ async def resolver_cancion(entrada: str) -> tuple[str, str | None]:
         except Exception:
             pass
 
-    # 4b. Búsqueda rápida en YouTube Music (prioriza canciones de estudio oficiales completas)
+    # 4b. Búsqueda en YouTube Music
     for filtro in ("songs", "videos"):
         try:
             resultados_ytm = await asyncio.wait_for(
@@ -115,9 +108,8 @@ async def resolver_cancion(entrada: str) -> tuple[str, str | None]:
                     titulo_ytm = titulo_previo or f"{nombre} - {artista_nom}".strip(" -")
                     return url_resuelta, titulo_ytm
         except Exception as e:
-            print(f"Aviso: búsqueda en YT Music ({filtro}) falló ({e})")
+            print(f"Aviso: búsqueda en YT Music ({filtro}) falló ({e})", flush=True)
 
-    # 4c. Respaldo directo mediante ytsearch1 de yt-dlp
     return f"ytsearch1:{limpia}", titulo_previo
 
 
@@ -135,10 +127,6 @@ def crear_embed(info, titulo, cabecera):
 
 
 def obtener_stream_y_headers(info: dict) -> tuple[str | None, dict]:
-    """
-    Selecciona la mejor URL de streaming directo de audio junto con sus cabeceras HTTP exactas
-    (combinando cabeceras globales y específicas del formato como Referer o User-Agent).
-    """
     if not info:
         return None, {}
 
@@ -148,20 +136,38 @@ def obtener_stream_y_headers(info: dict) -> tuple[str | None, dict]:
         return info['url'], headers_base
 
     formatos = info.get('formats') or []
-    # 1. Priorizar streams de audio HTTPS directos (no manifiestos HLS/m3u8)
     for f in reversed(formatos):
         proto = (f.get('protocol') or '').lower()
         if f.get('acodec') != 'none' and f.get('url') and 'm3u8' not in proto:
             headers_fmt = {**headers_base, **(f.get('http_headers') or {})}
             return f['url'], headers_fmt
 
-    # 2. Aceptar cualquier formato con audio disponible
     for f in reversed(formatos):
         if f.get('acodec') != 'none' and f.get('url'):
             headers_fmt = {**headers_base, **(f.get('http_headers') or {})}
             return f['url'], headers_fmt
 
     return None, headers_base
+
+
+def _compactar_info(datos: dict, usa_cookies: bool, modo: str) -> dict:
+    """
+    Extrae únicamente los campos necesarios para reproducir y mostrar el embed,
+    liberando de inmediato varios MB de diccionarios (formats, subtitles, etc.).
+    """
+    url_stream, headers = obtener_stream_y_headers(datos)
+    return {
+        'url': url_stream,
+        'http_headers': headers,
+        'title': datos.get('title'),
+        'thumbnail': datos.get('thumbnail'),
+        'duration': datos.get('duration'),
+        'webpage_url': datos.get('webpage_url'),
+        'protocol': datos.get('protocol'),
+        'ext': datos.get('ext'),
+        '_usando_cookies': usa_cookies,
+        '_modo_extraccion': modo,
+    }
 
 
 class FuenteAudioConLog(discord.FFmpegAudio):
@@ -191,7 +197,6 @@ class FuenteAudioConLog(discord.FFmpegAudio):
             cabeceras.append(f"Cookie: {cookie_str}")
 
         if cabeceras:
-            # En FFmpeg la opción -headers requiere pares separados por \r\n seguidos de \r\n al final
             texto_headers = "\r\n".join(cabeceras) + "\r\n"
             args.extend(['-headers', texto_headers])
 
@@ -223,9 +228,9 @@ class FuenteAudioConLog(discord.FFmpegAudio):
             if not ret or len(ret) != discord.player.OpusEncoder.FRAME_SIZE:
                 time.sleep(0.1)
                 err = self.stderr_buf.getvalue().decode(errors='ignore').strip()
-                print(f"❌ Error crítico de FFmpeg al iniciar audio: {err}")
+                print(f"❌ Error crítico de FFmpeg al iniciar audio: {err}", flush=True)
             else:
-                print(f"🔊 FFmpeg transmitiendo audio con éxito ({len(ret)} bytes)")
+                print(f"🔊 FFmpeg transmitiendo audio con éxito ({len(ret)} bytes, RAM: {obtener_ram_mb()} MiB)", flush=True)
         if len(ret) != discord.player.OpusEncoder.FRAME_SIZE:
             return b''
         return ret
@@ -239,7 +244,6 @@ def crear_fuente_audio(info):
     if not url_stream:
         raise ValueError("No se pudo obtener el enlace de streaming de audio.")
 
-    # Solo enviamos Cookie: a FFmpeg si la extracción se realizó efectivamente con sesión de cookies válida
     cookie_str = obtener_cadena_cookies() if info.get('_usando_cookies') else ""
 
     return FuenteAudioConLog(
@@ -260,12 +264,7 @@ def _desempaquetar_entrada(datos: dict | None) -> dict | None:
 
 
 async def extraer_info(url: str) -> dict:
-    """
-    Extrae metadatos y stream de audio con cascada resiliente de 3 niveles:
-    1. Con cookies + PO Token (si hay sesión de cookies válida).
-    2. Sin cookies + PO Token (si las cookies rotaron o no existen).
-    3. Clientes alternativos de emergencia sin cookies.
-    """
+    """Extrae metadatos y URL de audio liberando memoria inmediatamente tras cada extracción."""
     def extraer():
         intentos = []
         if cookies_activas():
@@ -277,25 +276,27 @@ async def extraer_info(url: str) -> dict:
         for nombre_modo, usa_cookies, opts in intentos:
             try:
                 with yt_dlp.YoutubeDL(opts) as ydl:
-                    datos = _desempaquetar_entrada(ydl.extract_info(url, download=False))
-                    if datos:
-                        datos['_usando_cookies'] = usa_cookies
-                        datos['_modo_extraccion'] = nombre_modo
-                        return datos
+                    bruto = _desempaquetar_entrada(ydl.extract_info(url, download=False))
+                    if bruto:
+                        compacto = _compactar_info(bruto, usa_cookies, nombre_modo)
+                        del bruto
+                        gc.collect()
+                        return compacto
             except Exception as e:
-                msg = str(e)
+                msg = str(e) or repr(e)
                 errores.append((nombre_modo, msg))
-                print(f"⚠️ Extracción modo '{nombre_modo}' falló ({msg[:180]})")
+                print(f"⚠️ Extracción modo '{nombre_modo}' falló ({msg[:180]})", flush=True)
                 if usa_cookies and any(k in msg.lower() for k in ("page needs to be reloaded", "not a bot", "sign in")):
                     marcar_cookies_invalidas("fallo en extracción autenticada")
+            finally:
+                gc.collect()
 
-        # Si todos fallaron, lanzar el error más representativo (el de PO Token limpio)
         for modo, msg in errores:
             if modo == "pot_limpio":
                 raise RuntimeError(msg)
         raise RuntimeError(errores[-1][1] if errores else "No se pudo extraer la información del audio.")
 
-    return await asyncio.to_thread(extraer)
+    return await asyncio.wait_for(asyncio.to_thread(extraer), timeout=30.0)
 
 
 # =========================================================
@@ -348,22 +349,59 @@ class Musica(commands.Cog):
         self.control_inactividad.cancel()
         self.auto_keepalive_render.cancel()
 
+    async def _conectar_voz_seguro(self, interaction: discord.Interaction, canal_voz: discord.abc.Connectable):
+        """
+        Conecta o mueve al bot al canal de voz limpiando cualquier sesión fantasma previa
+        y ensordeciéndose (self_deaf=True) para ahorrar ancho de banda y RAM.
+        """
+        vc = interaction.guild.voice_client
+        if vc and not vc.is_connected():
+            print("⚠️ [Voz] Limpiando cliente de voz desconectado previo...", flush=True)
+            try:
+                await vc.disconnect(force=True)
+            except Exception:
+                pass
+            vc = None
+
+        if not vc:
+            # Si Discord aún muestra una sesión fantasma tras un reinicio, forzamos limpieza antes de conectar
+            if interaction.guild.me and interaction.guild.me.voice:
+                print("⚠️ [Voz] Detectada sesión fantasma en el servidor; reseteando estado de voz...", flush=True)
+                try:
+                    await interaction.guild.change_voice_state(channel=None)
+                    await asyncio.sleep(0.8)
+                except Exception:
+                    pass
+
+            print(f"🔌 [Voz] Conectando al canal '{canal_voz}' (RAM: {obtener_ram_mb()} MiB)...", flush=True)
+            vc = await canal_voz.connect(timeout=20.0, reconnect=True, self_deaf=True)
+            print(f"✅ [Voz] Conectado correctamente a '{canal_voz}'.", flush=True)
+        elif vc.channel != canal_voz:
+            await vc.move_to(canal_voz)
+            try:
+                await interaction.guild.change_voice_state(channel=canal_voz, self_deaf=True)
+            except Exception:
+                pass
+
+        return vc
+
     def _al_terminar(self, guild_id, vc, canal_texto, fuente=None):
         def despues_de_reproducir(error):
             if error:
-                print(f"❌ Error en reproducción FFmpeg: {error}")
+                print(f"❌ Error en reproducción FFmpeg: {error}", flush=True)
             if fuente and hasattr(fuente, 'stderr_buf'):
                 time.sleep(0.05)
                 err_salida = fuente.stderr_buf.getvalue().decode(errors='ignore').strip()
                 if err_salida:
-                    print(f"📋 FFmpeg stderr log: {err_salida[-500:]}")
+                    print(f"📋 FFmpeg stderr log: {err_salida[-500:]}", flush=True)
+            gc.collect()
             coro = self.reproducir_siguiente(guild_id, vc, canal_texto)
             asyncio.run_coroutine_threadsafe(coro, self.bot.loop)
         return despues_de_reproducir
 
     async def reproducir_siguiente(self, guild_id, vc, canal_texto):
         while guild_id in self.colas and len(self.colas[guild_id]) > 0:
-            if not vc.is_connected():
+            if not vc or not vc.is_connected():
                 actualizar_info(cancion=None, cola_longitud=0, en_voz=False)
                 return
             siguiente_cancion = self.colas[guild_id].pop(0)
@@ -388,13 +426,13 @@ class Musica(commands.Cog):
                 await canal_texto.send(embed=crear_embed(info, titulo, "💿 Sonando ahora"), view=ReproductorView())
                 return
             except Exception as e:
-                error_msg = str(e)
-                print(f"Error extrayendo audio en cola ({titulo}): {error_msg}")
+                error_msg = str(e).strip() or repr(e)
+                print(f"Error extrayendo audio en cola ({titulo}): {error_msg}", flush=True)
                 try:
                     if "not a bot" in error_msg.lower() or "sign in to confirm" in error_msg.lower():
                         await canal_texto.send(
                             "⚠️ **YouTube ha bloqueado la petición en el servidor.**\n"
-                            "Renueva el archivo `cookies.txt` en Render exportándolo desde una ventana de incógnito recién cerrada."
+                            "Renueva el archivo `cookies.txt` desde una ventana de incógnito cerrada."
                         )
                     else:
                         await canal_texto.send(f"⚠️ No he podido reproducir **{titulo}**, paso a la siguiente.")
@@ -432,7 +470,6 @@ class Musica(commands.Cog):
             opciones = []
             urls_vistas = set()
 
-            # 1. Resultados prioritarios de PostgreSQL con URL canónica completa
             for fila in filas_db:
                 nombre_db, artista_db, enlace_db = fila
                 url_canonica = construir_url_youtube(enlace_db) or limpiar_entrada_enlace(enlace_db)
@@ -441,7 +478,6 @@ class Musica(commands.Cog):
                     texto_visual = f"💾 {nombre_db} - {artista_db}"
                     opciones.append(app_commands.Choice(name=texto_visual[:100], value=url_canonica))
 
-            # 2. Resultados en tiempo real de YouTube Music con URL canónica completa
             for res in resultados_yt:
                 if len(opciones) >= 25:
                     break
@@ -458,7 +494,6 @@ class Musica(commands.Cog):
             return []
 
     async def _cargar_playlist(self, interaction: discord.Interaction, enlace: str, al_principio: bool = False):
-        """Carga playlists tanto de YouTube como de Spotify (playlists y álbumes)."""
         canal_voz = interaction.user.voice.channel
         limpia = limpiar_entrada_enlace(enlace)
         guild_id = interaction.guild.id
@@ -481,16 +516,12 @@ class Musica(commands.Cog):
             else:
                 self.colas[guild_id].extend(nuevas)
 
+            vc = await self._conectar_voz_seguro(interaction, canal_voz)
             actualizar_info(cola_longitud=len(self.colas[guild_id]), en_voz=True)
             await interaction.followup.send(
                 f"📚 ¡Éxito! Se han añadido **{len(nuevas)}** canciones de Spotify (**{datos_sp['titulo']}**) a la cola."
             )
 
-            vc = interaction.guild.voice_client
-            if not vc:
-                vc = await canal_voz.connect()
-            elif vc.channel != canal_voz:
-                await vc.move_to(canal_voz)
             if vc and not vc.is_playing() and not vc.is_paused():
                 await self.reproducir_siguiente(guild_id, vc, interaction.channel)
             return
@@ -509,8 +540,10 @@ class Musica(commands.Cog):
                         marcar_cookies_invalidas("fallo leyendo playlist")
                     else:
                         raise e
+                finally:
+                    gc.collect()
 
-        info = await asyncio.to_thread(extraer_pl)
+        info = await asyncio.wait_for(asyncio.to_thread(extraer_pl), timeout=25.0)
         if not info or 'entries' not in info:
             await interaction.followup.send("❌ Eso no parece ser una playlist válida o accesible.")
             return
@@ -539,29 +572,26 @@ class Musica(commands.Cog):
         else:
             self.colas[guild_id].extend(nuevas)
 
+        vc = await self._conectar_voz_seguro(interaction, canal_voz)
         actualizar_info(cola_longitud=len(self.colas[guild_id]), en_voz=True)
         await interaction.followup.send(f"📚 ¡Éxito! Se han añadido **{len(nuevas)}** canciones a la cola.")
 
-        vc = interaction.guild.voice_client
-        if not vc:
-            vc = await canal_voz.connect()
-        elif vc.channel != canal_voz:
-            await vc.move_to(canal_voz)
         if vc and not vc.is_playing() and not vc.is_paused():
             await self.reproducir_siguiente(guild_id, vc, interaction.channel)
 
     async def _reproducir_o_encolar(self, interaction: discord.Interaction, cancion: str, al_principio: bool):
-        """Lógica común de /play y /playnext."""
+        """Lógica común de /play y /playnext optimizada en RAM y tiempos de respuesta."""
         await interaction.response.defer()
-        if not interaction.user.voice:
+        if not interaction.user.voice or not interaction.user.voice.channel:
             await interaction.followup.send("❌ ¡Tienes que meterte en un canal de voz primero!")
             return
 
         canal_voz = interaction.user.voice.channel
         entrada_limpia = limpiar_entrada_enlace(cancion)
+        t0 = time.monotonic()
+        print(f"▶️ [/play] Solicitud de '{interaction.user}': {entrada_limpia!r} (RAM: {obtener_ram_mb()} MiB)", flush=True)
 
         try:
-            # Si pegaron directamente una playlist pura de YouTube o una playlist/álbum de Spotify en /play
             es_spotify_lista = bool(
                 any(d in entrada_limpia.lower() for d in ('open.spotify.com', 'play.spotify.com'))
                 and any(seg in entrada_limpia.lower() for seg in ('/playlist/', '/album/'))
@@ -570,17 +600,17 @@ class Musica(commands.Cog):
                 await self._cargar_playlist(interaction, entrada_limpia, al_principio=al_principio)
                 return
 
-            vc = interaction.guild.voice_client
-            if not vc:
-                vc = await canal_voz.connect()
-            elif vc.channel != canal_voz:
-                await vc.move_to(canal_voz)
-
-            # Normalizamos y resolvemos la URL o búsqueda
+            # 1. Resolver y extraer el stream ANTES o junto con voz para responder siempre rápido
             url_reproducible, titulo_previo = await resolver_cancion(entrada_limpia)
+            print(f"🔍 [/play] Enlace resuelto ({time.monotonic()-t0:.1f}s): {url_reproducible}", flush=True)
+
             info = await extraer_info(url_reproducible)
             titulo = titulo_previo or info.get('title', 'Canción desconocida')
             url_final_cola = construir_url_youtube(info.get('webpage_url') or '') or url_reproducible
+            print(f"🎬 [/play] Stream extraído ({time.monotonic()-t0:.1f}s, RAM: {obtener_ram_mb()} MiB): {titulo}", flush=True)
+
+            # 2. Conectar al canal de voz de forma segura (limpiando posibles sesiones fantasma)
+            vc = await self._conectar_voz_seguro(interaction, canal_voz)
 
             guild_id = interaction.guild.id
             if guild_id not in self.colas:
@@ -601,10 +631,17 @@ class Musica(commands.Cog):
                 vc.play(fuente_audio, after=self._al_terminar(guild_id, vc, interaction.channel, fuente=fuente_audio))
                 actualizar_info(cancion=titulo, cola_longitud=len(self.colas.get(guild_id, [])), en_voz=True)
                 await interaction.followup.send(embed=crear_embed(info, titulo, "💿 Poniendo temazo"), view=ReproductorView())
+                print(f"✅ [/play] Reproduciendo '{titulo}' en {time.monotonic()-t0:.1f}s totales (RAM: {obtener_ram_mb()} MiB)", flush=True)
 
+        except asyncio.TimeoutError:
+            print("❌ [/play] Timeout conectando a voz o extrayendo audio.", flush=True)
+            await interaction.followup.send(
+                "⏱️ **Tiempo de espera agotado** al conectar al canal de voz o extraer el audio. "
+                "Prueba de nuevo en unos segundos (verifica que el bot tenga permisos de **Conectar** y **Hablar** en ese canal)."
+            )
         except Exception as e:
-            error_msg = str(e)
-            print(f"Error en play/playnext: {error_msg}")
+            error_msg = str(e).strip() or repr(e)
+            print(f"❌ Error en play/playnext: {error_msg}", flush=True)
             es_bot_error = any(frase in error_msg.lower() for frase in [
                 "confirm you're not a bot",
                 "confirm you’re not a bot",
@@ -615,7 +652,7 @@ class Musica(commands.Cog):
             if es_bot_error:
                 await interaction.followup.send(
                     "⚠️ **YouTube ha bloqueado temporalmente la IP del servidor.**\n"
-                    "👉 **Solución definitiva:** Exporta `cookies.txt` desde una **ventana de incógnito** en YouTube (ciérrala nada más exportar para que las cookies no roten) y súbelo a Secret Files en Render."
+                    "👉 Exporta `cookies.txt` desde una **ventana de incógnito** cerrada y actualízalo en Render."
                 )
             else:
                 await interaction.followup.send(f"❌ Ocurrió un error: {error_msg[:1800]}")
@@ -649,7 +686,7 @@ class Musica(commands.Cog):
     @app_commands.describe(criterios="Ej: Bad Bunny, Eladio Carrion")
     async def radio(self, interaction: discord.Interaction, criterios: str):
         await interaction.response.defer()
-        if not interaction.user.voice:
+        if not interaction.user.voice or not interaction.user.voice.channel:
             await interaction.followup.send("❌ ¡Tienes que meterte en un canal de voz primero!")
             return
 
@@ -681,33 +718,31 @@ class Musica(commands.Cog):
                     self.colas[guild_id].append({'url': url_video, 'titulo': titulo})
                     canciones_filtradas += 1
 
+            vc = await self._conectar_voz_seguro(interaction, canal_voz)
             await interaction.followup.send(f"📻 **¡Modo Radio YT Activado!** He filtrado y añadido **{canciones_filtradas}** temazos basados en: *{criterios}*")
 
-            vc = interaction.guild.voice_client
-            if not vc:
-                vc = await canal_voz.connect()
-            elif vc.channel != canal_voz:
-                await vc.move_to(canal_voz)
             if vc and not vc.is_playing() and not vc.is_paused():
                 await self.reproducir_siguiente(guild_id, vc, interaction.channel)
 
         except Exception as e:
-            print(f"Error en radio: {e}")
-            await interaction.followup.send(f"❌ Ocurrió un error sintonizando la radio: {str(e)[:1800]}")
+            error_msg = str(e).strip() or repr(e)
+            print(f"Error en radio: {error_msg}", flush=True)
+            await interaction.followup.send(f"❌ Ocurrió un error sintonizando la radio: {error_msg[:1800]}")
 
     @app_commands.command(name="playlist", description="Carga una lista de reproducción entera de YouTube o Spotify")
     @app_commands.describe(enlace="El enlace de la playlist o álbum de YouTube / Spotify")
     async def playlist(self, interaction: discord.Interaction, enlace: str):
         await interaction.response.defer()
-        if not interaction.user.voice:
+        if not interaction.user.voice or not interaction.user.voice.channel:
             await interaction.followup.send("❌ ¡Tienes que meterte en un canal de voz primero!")
             return
 
         try:
             await self._cargar_playlist(interaction, enlace, al_principio=False)
         except Exception as e:
-            print(f"Error en playlist: {e}")
-            await interaction.followup.send(f"❌ Ocurrió un error leyendo la playlist: {str(e)[:1800]}")
+            error_msg = str(e).strip() or repr(e)
+            print(f"Error en playlist: {error_msg}", flush=True)
+            await interaction.followup.send(f"❌ Ocurrió un error leyendo la playlist: {error_msg[:1800]}")
 
     @app_commands.command(name="clear", description="Vacía toda la lista de canciones en espera")
     async def clear(self, interaction: discord.Interaction):
@@ -768,7 +803,6 @@ class Musica(commands.Cog):
 
     @tasks.loop(minutes=5.0)
     async def auto_keepalive_render(self):
-        """Si el bot está reproduciendo música en Render, se auto-hace ping cada 5 min para que el servidor no se duerma."""
         url_base = os.getenv("RENDER_EXTERNAL_URL") or os.getenv("APP_URL")
         if not url_base:
             return
@@ -782,7 +816,7 @@ class Musica(commands.Cog):
                     with urllib.request.urlopen(req, timeout=5) as r:
                         r.read()
                 except Exception as e:
-                    print(f"⚠️ Error en ping keepalive de Render: {e}")
+                    print(f"⚠️ Error en ping keepalive de Render: {e}", flush=True)
             await asyncio.to_thread(_ping)
 
     @control_inactividad.before_loop

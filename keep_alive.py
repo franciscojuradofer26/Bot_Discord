@@ -1,17 +1,23 @@
 from flask import Flask, render_template, jsonify, request
 from threading import Thread
 import os
+import gc
 
 app = Flask(__name__)
 
-# Variable global para que Flask y Discord se comuniquen
 estado_bot = "iniciando"
+_bot_ref = None
 info_bot = {
     "servidores": 0,
     "cancion_actual": None,
     "cola_longitud": 0,
     "en_voz": False
 }
+
+
+def registrar_bot(bot):
+    global _bot_ref
+    _bot_ref = bot
 
 
 def cambiar_estado(nuevo_estado):
@@ -46,15 +52,18 @@ def status():
 
 @app.route('/diagnostico')
 def diagnostico():
-    """Endpoint de salud técnica (sin exponer secretos) para verificar motor de audio en la nube."""
+    """Endpoint de salud técnica y memoria RAM (sin exponer secretos)."""
     import utilidades_yt as uyt
+    gc.collect()
     datos = {
         "estado_bot": estado_bot,
+        "ram_rss_mb": uyt.obtener_ram_mb(),
         "yt_dlp": uyt.yt_dlp.version.__version__,
         "js_runtime": uyt.JS_TIPO,
-        "pot_server_activo": uyt.POT_ACTIVO,
+        "pot_cli_disponible": uyt.POT_ACTIVO,
         "cookies_cargadas": uyt.HAY_COOKIES,
         "cookies_sesion_activa": uyt.cookies_activas(),
+        "clientes_voz_activos": len(_bot_ref.voice_clients) if _bot_ref else 0,
     }
 
     if request.args.get("test") == "1":
@@ -76,13 +85,15 @@ def diagnostico():
                     "ext": info.get("ext"),
                     "modo_extraccion": info.get("_modo_extraccion"),
                     "usando_cookies": bool(info.get("_usando_cookies")),
+                    "ram_tras_prueba_mb": uyt.obtener_ram_mb(),
                 }
             finally:
                 fuente.cleanup()
+                gc.collect()
         except Exception as e:
             datos["prueba_audio"] = {
                 "ok": False,
-                "error": str(e)[:500]
+                "error": (str(e) or repr(e))[:500]
             }
 
     return jsonify(datos)
