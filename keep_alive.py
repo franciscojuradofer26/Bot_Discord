@@ -74,6 +74,7 @@ def diagnostico():
                     "titulo": titulo_res or info.get("title"),
                     "protocolo": info.get("protocol"),
                     "ext": info.get("ext"),
+                    "modo_extraccion": info.get("_modo_extraccion"),
                     "usando_cookies": bool(info.get("_usando_cookies")),
                 }
             finally:

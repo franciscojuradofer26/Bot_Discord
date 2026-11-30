@@ -526,9 +526,8 @@ def _base_opciones() -> dict:
 
 def opciones_yt(usar_cookies: bool | None = None, **extra) -> dict:
     """
-    Genera opciones óptimas de yt-dlp:
-    - Si usar_cookies es True (o None y hay cookies activas): usa clientes web autenticados + cookies + PO Token.
-    - Si no hay cookies (o fueron rotadas): usa clientes compatibles con PO Token (mweb, web, tv) sin cookies.
+    Genera opciones óptimas de yt-dlp aprovechando los clientes nativos de finales de 2026
+    (tv_samsung, visionos, tv_simply + bgutil-pot PO Tokens).
     """
     opciones = _base_opciones()
     con_cookies = cookies_activas() if usar_cookies is None else (usar_cookies and cookies_activas())
@@ -536,12 +535,13 @@ def opciones_yt(usar_cookies: bool | None = None, **extra) -> dict:
     extractor_youtube = {}
     if con_cookies:
         opciones['cookiefile'] = ARCHIVO_COOKIES
-        extractor_youtube['player_client'] = ['web', 'mweb', 'web_embedded', 'tv']
+        # Dejamos los clientes autenticados óptimos de yt-dlp 2026.11+ (tv_samsung, web_embedded, web)
+        extractor_youtube['player_client'] = ['tv_samsung', 'web_embedded', 'web']
     else:
         if POT_ACTIVO:
-            extractor_youtube['player_client'] = ['mweb', 'web', 'tv', 'web_embedded']
+            extractor_youtube['player_client'] = ['tv_samsung', 'tv_simply', 'visionos', 'mweb']
         else:
-            extractor_youtube['player_client'] = ['android', 'mweb', 'web_embedded']
+            extractor_youtube['player_client'] = ['tv_samsung', 'visionos', 'ios_producer']
 
     extractor_args = {'youtube': extractor_youtube}
     if POT_ACTIVO:
@@ -554,12 +554,14 @@ def opciones_yt(usar_cookies: bool | None = None, **extra) -> dict:
 
 def opciones_yt_fallback(**extra) -> dict:
     """
-    Estrategia de emergencia SIEMPRE limpia de cookies caducadas, probando clientes alternativos.
+    Estrategia directa sin webpage (evita el muro de escritorio en IPs de datacenter)
+    usando clientes nativos iOS Producer / VisionOS / Android VR.
     """
     opciones = _base_opciones()
     extractor_args = {
         'youtube': {
-            'player_client': ['tv_downgraded', 'web_embedded', 'android', 'ios']
+            'player_client': ['ios_producer', 'visionos', 'android_vr'],
+            'player_skip': ['webpage', 'configs'],
         }
     }
     if POT_ACTIVO:

@@ -280,6 +280,7 @@ async def extraer_info(url: str) -> dict:
                     datos = _desempaquetar_entrada(ydl.extract_info(url, download=False))
                     if datos:
                         datos['_usando_cookies'] = usa_cookies
+                        datos['_modo_extraccion'] = nombre_modo
                         return datos
             except Exception as e:
                 msg = str(e)
