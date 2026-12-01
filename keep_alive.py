@@ -70,6 +70,7 @@ def diagnostico():
         import asyncio
         from cogs.musica import resolver_cancion, extraer_info, crear_fuente_audio
         vid_test = request.args.get("q", "1hFiGfJM3L4")
+        url_res = None
         try:
             url_res, titulo_res = asyncio.run(resolver_cancion(vid_test))
             info = asyncio.run(extraer_info(url_res))
@@ -81,6 +82,7 @@ def diagnostico():
                     "bytes_pcm_leidos": total_bytes,
                     "url_resuelta": url_res,
                     "titulo": titulo_res or info.get("title"),
+                    "format_id": info.get("format_id"),
                     "protocolo": info.get("protocol"),
                     "ext": info.get("ext"),
                     "modo_extraccion": info.get("_modo_extraccion"),
@@ -91,10 +93,33 @@ def diagnostico():
                 fuente.cleanup()
                 gc.collect()
         except Exception as e:
-            datos["prueba_audio"] = {
+            detalle_err = {
                 "ok": False,
-                "error": (str(e) or repr(e))[:500]
+                "url_resuelta": url_res,
+                "error": (str(e) or repr(e))[:500],
             }
+            if url_res:
+                try:
+                    opts_diag = uyt.opciones_yt(ignore_no_formats_error=True, check_formats=False)
+                    with uyt.yt_dlp.YoutubeDL(opts_diag) as ydl:
+                        raw = ydl.extract_info(url_res, download=False)
+                        fmts = (raw or {}).get("formats") or []
+                        detalle_err["formatos_detectados"] = [
+                            {
+                                "id": f.get("format_id"),
+                                "ext": f.get("ext"),
+                                "acodec": f.get("acodec"),
+                                "vcodec": f.get("vcodec"),
+                                "proto": f.get("protocol"),
+                                "drm": bool(f.get("has_drm")),
+                            }
+                            for f in fmts[:15]
+                        ]
+                        del raw
+                        gc.collect()
+                except Exception as e_diag:
+                    detalle_err["diag_error"] = str(e_diag)[:200]
+            datos["prueba_audio"] = detalle_err
 
     return jsonify(datos)
 

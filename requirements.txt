@@ -1,6 +1,5 @@
 discord.py
 PyNaCl
-yt-dlp
 yt-dlp-ejs
 ytmusicapi
 psycopg2-binary

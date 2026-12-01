@@ -480,8 +480,7 @@ class _LoggerYTDLP:
         texto = str(msg)
         if "cookies are no longer valid" in texto or "rotated in the browser" in texto:
             marcar_cookies_invalidas("rotadas en el navegador")
-        if MODO_DEBUG or any(k in texto for k in ("ERROR", "Signature solving", "challenge solving", "[jsc]")):
-            print(f"[yt-dlp WARN] {texto}", flush=True)
+        print(f"[yt-dlp WARN] {texto}", flush=True)
 
     def error(self, msg):
         print(f"[yt-dlp] {msg}", flush=True)
@@ -490,13 +489,15 @@ class _LoggerYTDLP:
 FORMATO_AUDIO_OPTIMO = (
     "bestaudio[protocol^=http][protocol!*=m3u8][ext=webm]/"
     "bestaudio[protocol^=http][protocol!*=m3u8]/"
-    "bestaudio/best"
+    "bestaudio/"
+    "best[acodec!=none]"
 )
 
 
 def _base_opciones() -> dict:
     opciones = {
         'format': FORMATO_AUDIO_OPTIMO,
+        'check_formats': 'selected',
         'noplaylist': True,
         'quiet': not MODO_DEBUG,
         'verbose': MODO_DEBUG,
@@ -515,18 +516,23 @@ def opciones_yt(usar_cookies: bool | None = None, **extra) -> dict:
     opciones = _base_opciones()
     con_cookies = cookies_activas() if usar_cookies is None else (usar_cookies and cookies_activas())
 
-    extractor_youtube = {}
+    extractor_youtube = {
+        'formats': ['duplicate'],
+    }
     extractor_args = {'youtube': extractor_youtube}
 
     if con_cookies:
         opciones['cookiefile'] = ARCHIVO_COOKIES
-        # tv_samsung, web_embedded y tv entregan streams HTTPS directos (no forzados a SABR como mweb/web en datacenters)
-        extractor_youtube['player_client'] = ['tv_samsung', 'web_embedded', 'tv', 'web']
+        # Clientes autenticados con soporte PO Token + HLS Safari, verificados al vuelo con check_formats='selected'
+        extractor_youtube['player_client'] = ['web_creator', 'mweb', 'web_embedded', 'web_safari', 'tv_samsung', 'web']
     else:
-        extractor_youtube['player_client'] = ['tv_simply', 'ios_producer']
-        extractor_youtube['player_skip'] = ['webpage', 'configs']
+        if POT_ACTIVO:
+            extractor_youtube['player_client'] = ['visionos', 'ios_producer', 'tv_simply', 'mweb']
+        else:
+            extractor_youtube['player_client'] = ['visionos', 'ios_producer', 'tv_simply']
 
     if POT_ACTIVO:
+        extractor_youtube['fetch_pot'] = ['always']
         extractor_args['youtubepot-bgutilhttp'] = {'base_url': [f'http://127.0.0.1:{PUERTO_POT}']}
 
     opciones['extractor_args'] = extractor_args
@@ -538,11 +544,12 @@ def opciones_yt_fallback(**extra) -> dict:
     opciones = _base_opciones()
     extractor_args = {
         'youtube': {
-            'player_client': ['ios_producer', 'android_vr'],
-            'player_skip': ['webpage', 'configs'],
+            'player_client': ['visionos', 'ios_producer', 'android_vr'],
+            'formats': ['duplicate'],
         }
     }
     if POT_ACTIVO:
+        extractor_args['youtube']['fetch_pot'] = ['always']
         extractor_args['youtubepot-bgutilhttp'] = {'base_url': [f'http://127.0.0.1:{PUERTO_POT}']}
     opciones['extractor_args'] = extractor_args
     opciones.update(extra)

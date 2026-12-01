@@ -2,8 +2,16 @@
 # Si algún paso falla, el build se para y Render te avisa
 set -e
 
-# 1. Instalar las librerías de Python usando wheels precompilados recientes (con lazy-extractors activados)
-pip install --no-cache-dir -U --pre -r requirements.txt
+# 1. Instalar las librerías base estables de Python
+pip install --no-cache-dir -U -r requirements.txt
+
+# 1b. Compilar yt-dlp desde la rama master de GitHub con lazy_extractors activados (~90 MiB menos de RAM)
+echo "Compilando yt-dlp (master) con lazy_extractors..."
+rm -rf /tmp/yt-dlp
+git clone --depth 1 https://github.com/yt-dlp/yt-dlp.git /tmp/yt-dlp
+(cd /tmp/yt-dlp && python devscripts/make_lazy_extractors.py)
+pip install --no-cache-dir --no-deps /tmp/yt-dlp
+rm -rf /tmp/yt-dlp
 
 # 2. Asegurar permisos de ejecución para el binario FFmpeg de imageio-ffmpeg
 python -c "import imageio_ffmpeg, os; p = imageio_ffmpeg.get_ffmpeg_exe(); os.chmod(p, 0o755); print('FFmpeg binario ejecutable:', p)"

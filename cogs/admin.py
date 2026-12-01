@@ -49,9 +49,9 @@ class Admin(commands.Cog):
         def comprobar():
             intentos = []
             if cookies_activas():
-                intentos.append(opciones_yt(usar_cookies=True, simulate=True))
-            intentos.append(opciones_yt(usar_cookies=False, simulate=True))
-            intentos.append(opciones_yt_fallback(simulate=True))
+                intentos.append(opciones_yt(usar_cookies=True, simulate=True, check_formats=False))
+            intentos.append(opciones_yt(usar_cookies=False, simulate=True, check_formats=False))
+            intentos.append(opciones_yt_fallback(simulate=True, check_formats=False))
 
             ultimo_error = None
             for idx, opts in enumerate(intentos):

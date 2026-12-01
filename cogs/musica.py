@@ -80,7 +80,7 @@ async def resolver_cancion(entrada: str) -> tuple[str, str | None]:
         try:
             filas_db = await asyncio.wait_for(
                 asyncio.to_thread(buscar_canciones, limpia, 5),
-                timeout=1.2
+                timeout=6.0
             )
             texto_min = limpia.lower()
             for nombre_db, artista_db, enlace_db in filas_db:
@@ -136,15 +136,21 @@ def obtener_stream_y_headers(info: dict) -> tuple[str | None, dict]:
     if info.get('url'):
         return info['url'], headers_base
 
+    req_fmts = info.get('requested_formats') or []
+    for f in reversed(req_fmts):
+        if f.get('acodec') != 'none' and not f.get('has_drm') and f.get('url'):
+            headers_fmt = {**headers_base, **(f.get('http_headers') or {})}
+            return f['url'], headers_fmt
+
     formatos = info.get('formats') or []
     for f in reversed(formatos):
         proto = (f.get('protocol') or '').lower()
-        if f.get('acodec') != 'none' and f.get('url') and 'm3u8' not in proto:
+        if f.get('acodec') != 'none' and not f.get('has_drm') and f.get('url') and 'm3u8' not in proto:
             headers_fmt = {**headers_base, **(f.get('http_headers') or {})}
             return f['url'], headers_fmt
 
     for f in reversed(formatos):
-        if f.get('acodec') != 'none' and f.get('url'):
+        if f.get('acodec') != 'none' and not f.get('has_drm') and f.get('url'):
             headers_fmt = {**headers_base, **(f.get('http_headers') or {})}
             return f['url'], headers_fmt
 
@@ -166,6 +172,7 @@ def _compactar_info(datos: dict, usa_cookies: bool, modo: str) -> dict:
         'webpage_url': datos.get('webpage_url'),
         'protocol': datos.get('protocol'),
         'ext': datos.get('ext'),
+        'format_id': datos.get('format_id'),
         '_usando_cookies': usa_cookies,
         '_modo_extraccion': modo,
     }
@@ -303,7 +310,7 @@ async def extraer_info(url: str) -> dict:
                     raise RuntimeError(msg)
             raise RuntimeError(errores[-1][1] if errores else "No se pudo extraer la información del audio.")
 
-    return await asyncio.wait_for(asyncio.to_thread(extraer), timeout=40.0)
+    return await asyncio.wait_for(asyncio.to_thread(extraer), timeout=75.0)
 
 
 # =========================================================
