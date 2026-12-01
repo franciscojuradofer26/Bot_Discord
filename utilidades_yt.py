@@ -11,9 +11,6 @@ import urllib.parse
 import urllib.request
 import http.cookiejar
 
-# Limitar consumo de RAM de V8 cuando yt-dlp invoca Deno (220 MiB evita crashes de V8 y mantiene el contenedor <400 MiB)
-os.environ.setdefault("DENO_V8_FLAGS", "--max-old-space-size=220")
-
 for _st in (sys.stdout, sys.stderr):
     if _st and hasattr(_st, 'reconfigure'):
         try:
@@ -454,7 +451,7 @@ POT_ACTIVO, POT_CLI_PATH = _iniciar_servidor_pot()
 print("----------------------------------------", flush=True)
 print(f"🎬 yt-dlp versión: {yt_dlp.version.__version__} (RAM total inicial: {obtener_ram_mb()} MiB)", flush=True)
 if JS_TIPO and JS_PATH:
-    print(f"🦕 JS Runtime ({JS_TIPO}): encontrado ({JS_PATH}, V8<=220MiB)", flush=True)
+    print(f"🦕 JS Runtime ({JS_TIPO}): encontrado ({JS_PATH})", flush=True)
 else:
     print("⚠️ JS Runtime: NO encontrado", flush=True)
 
@@ -483,8 +480,8 @@ class _LoggerYTDLP:
         texto = str(msg)
         if "cookies are no longer valid" in texto or "rotated in the browser" in texto:
             marcar_cookies_invalidas("rotadas en el navegador")
-        if MODO_DEBUG or "ERROR" in texto:
-            print(f"[yt-dlp] {texto}", flush=True)
+        if MODO_DEBUG or any(k in texto for k in ("ERROR", "Signature solving", "challenge solving", "[jsc]")):
+            print(f"[yt-dlp WARN] {texto}", flush=True)
 
     def error(self, msg):
         print(f"[yt-dlp] {msg}", flush=True)

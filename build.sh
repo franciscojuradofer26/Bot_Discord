@@ -2,8 +2,8 @@
 # Si algún paso falla, el build se para y Render te avisa
 set -e
 
-# 1. Instalar las librerías de Python usando wheels estables precompilados (con lazy-extractors activados)
-pip install --no-cache-dir -U -r requirements.txt
+# 1. Instalar las librerías de Python usando wheels precompilados recientes (con lazy-extractors activados)
+pip install --no-cache-dir -U --pre -r requirements.txt
 
 # 2. Asegurar permisos de ejecución para el binario FFmpeg de imageio-ffmpeg
 python -c "import imageio_ffmpeg, os; p = imageio_ffmpeg.get_ffmpeg_exe(); os.chmod(p, 0o755); print('FFmpeg binario ejecutable:', p)"
