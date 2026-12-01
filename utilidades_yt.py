@@ -506,8 +506,7 @@ def _base_opciones() -> dict:
         'no_warnings': False,
         'default_search': 'ytsearch',
         'remote_components': ['ejs:github'],
-        'socket_timeout': 10,
-        'source_address': '0.0.0.0',  # Fuerza IPv4 (evita cuelgues de 120s en rutas IPv6 en la nube)
+        'socket_timeout': 15,
         'logger': _LoggerYTDLP(),
     }
     if JS_TIPO and JS_PATH:
