@@ -524,9 +524,10 @@ def opciones_yt(usar_cookies: bool | None = None, **extra) -> dict:
     if con_cookies:
         opciones['cookiefile'] = ARCHIVO_COOKIES
         # mweb y web reproducen todo el catálogo musical sin bloqueo 152-18 de TV/embed ni error 403 de visionOS
-        extractor_youtube['player_client'] = ['mweb', 'web', 'tv']
+        extractor_youtube['player_client'] = ['mweb', 'web']
     else:
-        extractor_youtube['player_client'] = ['tv_simply', 'mweb', 'ios_producer']
+        extractor_youtube['player_client'] = ['tv_simply', 'ios_producer']
+        extractor_youtube['player_skip'] = ['webpage', 'configs']
 
     if POT_ACTIVO:
         extractor_args['youtubepot-bgutilhttp'] = {'base_url': [f'http://127.0.0.1:{PUERTO_POT}']}
