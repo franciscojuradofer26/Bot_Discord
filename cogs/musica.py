@@ -22,6 +22,7 @@ from utilidades_yt import (
     obtener_cadena_cookies,
     cookies_activas,
     marcar_cookies_invalidas,
+    sincronizar_cookies_disco,
     obtener_ram_mb,
     limpiar_entrada_enlace,
     obtener_video_id,
@@ -285,17 +286,22 @@ async def extraer_info(url: str) -> dict:
             if cookies_activas():
                 intentos.append(("autenticado", True, opciones_yt(usar_cookies=True)))
             intentos.append(("pot_limpio", False, opciones_yt(usar_cookies=False)))
+            intentos.append(("apple_directo", False, opciones_yt_fallback()))
 
             errores = []
             for nombre_modo, usa_cookies, opts in intentos:
                 try:
+                    compacto = None
                     with yt_dlp.YoutubeDL(opts) as ydl:
                         bruto = _desempaquetar_entrada(ydl.extract_info(url, download=False))
                         if bruto:
                             compacto = _compactar_info(bruto, usa_cookies, nombre_modo)
                             del bruto
-                            gc.collect()
-                            return compacto
+                    if compacto:
+                        if usa_cookies and cookies_activas():
+                            sincronizar_cookies_disco()
+                        gc.collect()
+                        return compacto
                 except Exception as e:
                     msg = str(e) or repr(e)
                     errores.append((nombre_modo, msg))

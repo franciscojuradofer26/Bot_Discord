@@ -2,6 +2,7 @@ import os
 import sys
 import shutil
 import base64
+import hashlib
 import re
 import json
 import time
@@ -315,44 +316,97 @@ def _validar_cookies(ruta_archivo: str) -> tuple[int, bool]:
         return 0, False
 
 
+_HASH_SEMILLA_COOKIES = ""
+_ULTIMO_HASH_COOKIES = ""
+_COOKIES_ROTADAS = False
+
+
+def _hash_texto(texto: str) -> str:
+    return hashlib.sha256(texto.encode("utf-8", errors="ignore")).hexdigest()[:16]
+
+
 def _preparar_cookies():
+    global _HASH_SEMILLA_COOKIES, _ULTIMO_HASH_COOKIES, _COOKIES_ROTADAS
+
+    contenido_semilla = None
     env_cookies = os.getenv("YOUTUBE_COOKIES") or os.getenv("COOKIES_DATA")
     if env_cookies and env_cookies.strip():
         try:
-            contenido = env_cookies.strip()
-            if not contenido.startswith("# Netscape") and "\t" not in contenido:
+            bruto = env_cookies.strip()
+            if not bruto.startswith("# Netscape") and "\t" not in bruto:
                 try:
-                    contenido = base64.b64decode(contenido).decode('utf-8')
+                    bruto = base64.b64decode(bruto).decode('utf-8')
                 except Exception:
                     pass
-            with open(RUTA_COOKIES_TEMP, "w", encoding="utf-8") as f:
-                f.write(_sanitizar_texto_cookies(contenido))
-            return RUTA_COOKIES_TEMP
+            contenido_semilla = _sanitizar_texto_cookies(bruto)
         except Exception as e:
             print(f"⚠️ Error procesando YOUTUBE_COOKIES: {e}", flush=True)
 
-    for ruta_origen in (RUTA_COOKIES_SECRETO, RUTA_COOKIES_LOCAL):
-        if os.path.exists(ruta_origen):
-            try:
-                with open(ruta_origen, "r", encoding="utf-8", errors="ignore") as f:
-                    contenido_reparado = _sanitizar_texto_cookies(f.read())
-                with open(RUTA_COOKIES_TEMP, "w", encoding="utf-8") as f:
-                    f.write(contenido_reparado)
-                return RUTA_COOKIES_TEMP
-            except Exception as e:
-                print(f"⚠️ Error leyendo cookies desde {ruta_origen}: {e}", flush=True)
+    if not contenido_semilla:
+        for ruta_origen in (RUTA_COOKIES_SECRETO, RUTA_COOKIES_LOCAL):
+            if os.path.exists(ruta_origen):
+                try:
+                    with open(ruta_origen, "r", encoding="utf-8", errors="ignore") as f:
+                        contenido_semilla = _sanitizar_texto_cookies(f.read())
+                    break
+                except Exception as e:
+                    print(f"⚠️ Error leyendo cookies desde {ruta_origen}: {e}", flush=True)
 
-    return None
+    if not contenido_semilla:
+        return None
+
+    _HASH_SEMILLA_COOKIES = _hash_texto(contenido_semilla)
+    contenido_final = contenido_semilla
+
+    # En contenedor Linux (Render), restaurar cookies refrescadas desde PostgreSQL si pertenecen a la misma semilla
+    if os.name != 'nt':
+        try:
+            from db import cargar_estado_cookies, guardar_estado_cookies
+            guardado_db, rotadas_db = cargar_estado_cookies(_HASH_SEMILLA_COOKIES)
+            if guardado_db:
+                contenido_final = guardado_db
+                _COOKIES_ROTADAS = rotadas_db
+            else:
+                guardar_estado_cookies(_HASH_SEMILLA_COOKIES, contenido_semilla, rotadas=False)
+        except Exception as e:
+            print(f"⚠️ Aviso sincronizando cookies iniciales con BBDD: {e}", flush=True)
+
+    try:
+        with open(RUTA_COOKIES_TEMP, "w", encoding="utf-8") as f:
+            f.write(contenido_final)
+        _ULTIMO_HASH_COOKIES = _hash_texto(contenido_final)
+        return RUTA_COOKIES_TEMP
+    except Exception as e:
+        print(f"⚠️ Error escribiendo cookies temporales: {e}", flush=True)
+        return None
 
 
 ARCHIVO_COOKIES = _preparar_cookies()
 TOTAL_COOKIES, SESION_VALIDA = _validar_cookies(ARCHIVO_COOKIES) if ARCHIVO_COOKIES else (0, False)
 HAY_COOKIES = ARCHIVO_COOKIES is not None and TOTAL_COOKIES > 0
-_COOKIES_ROTADAS = False
 
 
 def cookies_activas() -> bool:
     return bool(HAY_COOKIES and SESION_VALIDA and ARCHIVO_COOKIES and not _COOKIES_ROTADAS)
+
+
+def sincronizar_cookies_disco():
+    """Si yt-dlp refrescó tokens (ej. __Secure-1PSIDTS) en /tmp/cookies.txt, los guarda en PostgreSQL."""
+    global _ULTIMO_HASH_COOKIES
+    if os.name == 'nt' or not cookies_activas() or not _HASH_SEMILLA_COOKIES:
+        return
+    if not ARCHIVO_COOKIES or not os.path.exists(ARCHIVO_COOKIES):
+        return
+    try:
+        with open(ARCHIVO_COOKIES, "r", encoding="utf-8", errors="ignore") as f:
+            actual = f.read()
+        nuevo_hash = _hash_texto(actual)
+        if actual and nuevo_hash != _ULTIMO_HASH_COOKIES:
+            _ULTIMO_HASH_COOKIES = nuevo_hash
+            from db import guardar_estado_cookies
+            guardar_estado_cookies(_HASH_SEMILLA_COOKIES, actual, rotadas=False)
+    except Exception as e:
+        print(f"⚠️ Aviso al persistir refresco de cookies: {e}", flush=True)
 
 
 def marcar_cookies_invalidas(motivo: str = ""):
@@ -361,6 +415,14 @@ def marcar_cookies_invalidas(motivo: str = ""):
         _COOKIES_ROTADAS = True
         detalle = f" ({motivo})" if motivo else ""
         print(f"⚠️ Cookies de YouTube marcadas como caducadas/rotadas{detalle}.", flush=True)
+        if os.name != 'nt' and _HASH_SEMILLA_COOKIES and ARCHIVO_COOKIES and os.path.exists(ARCHIVO_COOKIES):
+            try:
+                with open(ARCHIVO_COOKIES, "r", encoding="utf-8", errors="ignore") as f:
+                    actual = f.read()
+                from db import guardar_estado_cookies
+                guardar_estado_cookies(_HASH_SEMILLA_COOKIES, actual, rotadas=True)
+            except Exception:
+                pass
 
 
 def obtener_cadena_cookies() -> str:
@@ -523,16 +585,15 @@ def opciones_yt(usar_cookies: bool | None = None, **extra) -> dict:
 
     if con_cookies:
         opciones['cookiefile'] = ARCHIVO_COOKIES
-        # Clientes autenticados con soporte PO Token + HLS Safari, verificados al vuelo con check_formats='selected'
-        extractor_youtube['player_client'] = ['web_creator', 'mweb', 'web_embedded', 'web_safari', 'tv_samsung', 'web']
+        # Clientes autenticados con soporte GVS PO Token + HLS Safari (sin fetch_pot='always' para no enviar PLAYER POT inválido)
+        extractor_youtube['player_client'] = ['web_creator', 'mweb', 'web_embedded', 'web_safari', 'web']
     else:
         if POT_ACTIVO:
-            extractor_youtube['player_client'] = ['visionos', 'ios_producer', 'tv_simply', 'mweb']
-        else:
             extractor_youtube['player_client'] = ['visionos', 'ios_producer', 'tv_simply']
+        else:
+            extractor_youtube['player_client'] = ['visionos', 'ios_producer']
 
     if POT_ACTIVO:
-        extractor_youtube['fetch_pot'] = ['always']
         extractor_args['youtubepot-bgutilhttp'] = {'base_url': [f'http://127.0.0.1:{PUERTO_POT}']}
 
     opciones['extractor_args'] = extractor_args
@@ -544,13 +605,11 @@ def opciones_yt_fallback(**extra) -> dict:
     opciones = _base_opciones()
     extractor_args = {
         'youtube': {
-            'player_client': ['visionos', 'ios_producer', 'android_vr'],
+            'player_client': ['visionos', 'ios_producer'],
+            'player_skip': ['webpage'],
             'formats': ['duplicate'],
         }
     }
-    if POT_ACTIVO:
-        extractor_args['youtube']['fetch_pot'] = ['always']
-        extractor_args['youtubepot-bgutilhttp'] = {'base_url': [f'http://127.0.0.1:{PUERTO_POT}']}
     opciones['extractor_args'] = extractor_args
     opciones.update(extra)
     return opciones
