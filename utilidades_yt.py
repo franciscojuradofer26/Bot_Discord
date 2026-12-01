@@ -4,12 +4,15 @@ import shutil
 import base64
 import re
 import json
+import time
+import atexit
+import subprocess
 import urllib.parse
 import urllib.request
 import http.cookiejar
 
-# Limitar consumo de RAM de V8 cuando yt-dlp invoca Deno en contenedores de 512 MiB (Render Free)
-os.environ.setdefault("DENO_V8_FLAGS", "--max-old-space-size=96")
+# Limitar consumo de RAM de V8 cuando yt-dlp invoca Deno (220 MiB evita crashes de V8 y mantiene el contenedor <400 MiB)
+os.environ.setdefault("DENO_V8_FLAGS", "--max-old-space-size=220")
 
 for _st in (sys.stdout, sys.stderr):
     if _st and hasattr(_st, 'reconfigure'):
@@ -30,6 +33,8 @@ import yt_dlp
 # Rutas de binarios locales instalados en build.sh
 RUTA_DENO_LOCAL = os.path.join(DIRECTORIO_BASE, ".deno", "bin", "deno.exe" if os.name == 'nt' else "deno")
 RUTA_BGUTIL_LOCAL = os.path.join(DIRECTORIO_BASE, ".bgutil", "bgutil-pot.exe" if os.name == 'nt' else "bgutil-pot")
+PUERTO_POT = int(os.getenv("POT_SERVER_PORT", "4416"))
+_PROCESO_POT = None
 
 # Rutas para cookies de YouTube
 RUTA_COOKIES_SECRETO = "/etc/secrets/cookies.txt"
@@ -39,18 +44,24 @@ RUTA_COOKIES_TEMP = "/tmp/cookies.txt" if os.name != 'nt' else os.path.join(DIRE
 MODO_DEBUG = os.getenv("YTDLP_DEBUG") == "1"
 
 
-def obtener_ram_mb() -> float:
-    """Devuelve el uso actual de memoria RSS del proceso en MiB (en Linux)."""
+def _leer_rss_proc(ruta_status: str) -> float:
     try:
-        if os.path.exists("/proc/self/status"):
-            with open("/proc/self/status", "r", encoding="utf-8") as f:
+        if os.path.exists(ruta_status):
+            with open(ruta_status, "r", encoding="utf-8") as f:
                 for linea in f:
                     if linea.startswith("VmRSS:"):
-                        kb = int(linea.split()[1])
-                        return round(kb / 1024.0, 1)
+                        return int(linea.split()[1]) / 1024.0
     except Exception:
         pass
     return 0.0
+
+
+def obtener_ram_mb() -> float:
+    """Devuelve la suma real de RAM RSS (Python + servidor bgutil-pot) en MiB."""
+    total = _leer_rss_proc("/proc/self/status")
+    if _PROCESO_POT is not None and _PROCESO_POT.poll() is None:
+        total += _leer_rss_proc(f"/proc/{_PROCESO_POT.pid}/status")
+    return round(total, 1)
 
 
 # =========================================================
@@ -387,30 +398,68 @@ def _detectar_js_runtime():
     return None, None
 
 
-def _detectar_pot_cli() -> str | None:
-    """Detecta el binario CLI bgutil-pot SIN dejar ningún servidor residente consumiendo RAM."""
-    if os.path.exists(RUTA_BGUTIL_LOCAL):
-        try:
-            os.chmod(RUTA_BGUTIL_LOCAL, 0o755)
-        except Exception:
-            pass
-        return RUTA_BGUTIL_LOCAL
-    return shutil.which("bgutil-pot")
+def _iniciar_servidor_pot() -> tuple[bool, str | None]:
+    """Arranca el microservidor Rust bgutil-pot (muy ligero en RAM) para generar PO Tokens en <50ms."""
+    global _PROCESO_POT
+    ruta_bin = RUTA_BGUTIL_LOCAL if os.path.exists(RUTA_BGUTIL_LOCAL) else shutil.which("bgutil-pot")
+    url_ping = f"http://127.0.0.1:{PUERTO_POT}/ping"
+
+    try:
+        with urllib.request.urlopen(url_ping, timeout=0.5) as r:
+            if r.status == 200:
+                return True, ruta_bin or "activo"
+    except Exception:
+        pass
+
+    if not ruta_bin:
+        return False, None
+
+    try:
+        os.chmod(ruta_bin, 0o755)
+    except Exception:
+        pass
+
+    try:
+        _PROCESO_POT = subprocess.Popen(
+            [ruta_bin, "server", "--host", "127.0.0.1", "--port", str(PUERTO_POT)],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL
+        )
+
+        def _detener_pot():
+            if _PROCESO_POT and _PROCESO_POT.poll() is None:
+                try:
+                    _PROCESO_POT.terminate()
+                except Exception:
+                    pass
+
+        atexit.register(_detener_pot)
+
+        for _ in range(15):
+            try:
+                with urllib.request.urlopen(url_ping, timeout=0.5) as r:
+                    if r.status == 200:
+                        return True, ruta_bin
+            except Exception:
+                time.sleep(0.2)
+    except Exception as e:
+        print(f"⚠️ No se pudo iniciar bgutil-pot: {e}", flush=True)
+
+    return False, ruta_bin
 
 
 JS_TIPO, JS_PATH = _detectar_js_runtime()
-POT_CLI_PATH = _detectar_pot_cli()
-POT_ACTIVO = POT_CLI_PATH is not None
+POT_ACTIVO, POT_CLI_PATH = _iniciar_servidor_pot()
 
 print("----------------------------------------", flush=True)
-print(f"🎬 yt-dlp versión: {yt_dlp.version.__version__} (RAM inicial: {obtener_ram_mb()} MiB)", flush=True)
+print(f"🎬 yt-dlp versión: {yt_dlp.version.__version__} (RAM total inicial: {obtener_ram_mb()} MiB)", flush=True)
 if JS_TIPO and JS_PATH:
-    print(f"🦕 JS Runtime ({JS_TIPO}): encontrado ({JS_PATH}, V8<=96MiB)", flush=True)
+    print(f"🦕 JS Runtime ({JS_TIPO}): encontrado ({JS_PATH}, V8<=220MiB)", flush=True)
 else:
     print("⚠️ JS Runtime: NO encontrado", flush=True)
 
 if POT_ACTIVO:
-    print(f"🛡️ PO Token CLI (modo bajo demanda, 0 MB en reposo): disponible ({POT_CLI_PATH})", flush=True)
+    print(f"🛡️ PO Token Server (bgutil-pot): ACTIVO en 127.0.0.1:{PUERTO_POT}", flush=True)
 
 if HAY_COOKIES and SESION_VALIDA:
     print(f"🍪 Cookies cargadas: {TOTAL_COOKIES} entradas activas", flush=True)
@@ -475,12 +524,13 @@ def opciones_yt(usar_cookies: bool | None = None, **extra) -> dict:
 
     if con_cookies:
         opciones['cookiefile'] = ARCHIVO_COOKIES
-        # tv_samsung no requiere generar PO Token cuando hay cookies válidas (rápido y muy ligero en RAM)
-        extractor_youtube['player_client'] = ['tv_samsung', 'web_embedded', 'web']
+        # mweb y web reproducen todo el catálogo musical sin bloqueo 152-18 de TV/embed ni error 403 de visionOS
+        extractor_youtube['player_client'] = ['mweb', 'web', 'tv']
     else:
-        extractor_youtube['player_client'] = ['tv_samsung', 'visionos', 'ios_producer']
-        if POT_CLI_PATH:
-            extractor_args['youtubepot-bgutilcli'] = {'cli_path': [POT_CLI_PATH]}
+        extractor_youtube['player_client'] = ['tv_simply', 'mweb', 'ios_producer']
+
+    if POT_ACTIVO:
+        extractor_args['youtubepot-bgutilhttp'] = {'base_url': [f'http://127.0.0.1:{PUERTO_POT}']}
 
     opciones['extractor_args'] = extractor_args
     opciones.update(extra)
@@ -491,10 +541,12 @@ def opciones_yt_fallback(**extra) -> dict:
     opciones = _base_opciones()
     extractor_args = {
         'youtube': {
-            'player_client': ['ios_producer', 'visionos', 'android_vr'],
+            'player_client': ['ios_producer', 'android_vr'],
             'player_skip': ['webpage', 'configs'],
         }
     }
+    if POT_ACTIVO:
+        extractor_args['youtubepot-bgutilhttp'] = {'base_url': [f'http://127.0.0.1:{PUERTO_POT}']}
     opciones['extractor_args'] = extractor_args
     opciones.update(extra)
     return opciones

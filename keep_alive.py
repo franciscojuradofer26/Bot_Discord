@@ -75,10 +75,10 @@ def diagnostico():
             info = asyncio.run(extraer_info(url_res))
             fuente = crear_fuente_audio(info)
             try:
-                frame = fuente.read()
+                total_bytes = sum(len(fuente.read()) for _ in range(25))
                 datos["prueba_audio"] = {
-                    "ok": len(frame) > 0,
-                    "bytes_pcm_leidos": len(frame),
+                    "ok": total_bytes >= 3840 * 10,
+                    "bytes_pcm_leidos": total_bytes,
                     "url_resuelta": url_res,
                     "titulo": titulo_res or info.get("title"),
                     "protocolo": info.get("protocol"),

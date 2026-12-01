@@ -4,6 +4,7 @@ import os
 import io
 import gc
 import time
+import threading
 import subprocess
 import sys
 import urllib.request
@@ -263,40 +264,47 @@ def _desempaquetar_entrada(datos: dict | None) -> dict | None:
     return datos
 
 
+_LOCK_EXTRACCION = threading.Lock()
+
+
 async def extraer_info(url: str) -> dict:
-    """Extrae metadatos y URL de audio liberando memoria inmediatamente tras cada extracción."""
+    """
+    Extrae metadatos y URL de audio serializando las llamadas a Deno para impedir
+    picos simultáneos de memoria RAM en contenedores de 512 MiB.
+    """
     def extraer():
-        intentos = []
-        if cookies_activas():
-            intentos.append(("autenticado", True, opciones_yt(usar_cookies=True)))
-        intentos.append(("pot_limpio", False, opciones_yt(usar_cookies=False)))
-        intentos.append(("emergencia", False, opciones_yt_fallback()))
+        with _LOCK_EXTRACCION:
+            intentos = []
+            if cookies_activas():
+                intentos.append(("autenticado", True, opciones_yt(usar_cookies=True)))
+            intentos.append(("pot_limpio", False, opciones_yt(usar_cookies=False)))
+            intentos.append(("emergencia", False, opciones_yt_fallback()))
 
-        errores = []
-        for nombre_modo, usa_cookies, opts in intentos:
-            try:
-                with yt_dlp.YoutubeDL(opts) as ydl:
-                    bruto = _desempaquetar_entrada(ydl.extract_info(url, download=False))
-                    if bruto:
-                        compacto = _compactar_info(bruto, usa_cookies, nombre_modo)
-                        del bruto
-                        gc.collect()
-                        return compacto
-            except Exception as e:
-                msg = str(e) or repr(e)
-                errores.append((nombre_modo, msg))
-                print(f"⚠️ Extracción modo '{nombre_modo}' falló ({msg[:180]})", flush=True)
-                if usa_cookies and any(k in msg.lower() for k in ("page needs to be reloaded", "not a bot", "sign in")):
-                    marcar_cookies_invalidas("fallo en extracción autenticada")
-            finally:
-                gc.collect()
+            errores = []
+            for nombre_modo, usa_cookies, opts in intentos:
+                try:
+                    with yt_dlp.YoutubeDL(opts) as ydl:
+                        bruto = _desempaquetar_entrada(ydl.extract_info(url, download=False))
+                        if bruto:
+                            compacto = _compactar_info(bruto, usa_cookies, nombre_modo)
+                            del bruto
+                            gc.collect()
+                            return compacto
+                except Exception as e:
+                    msg = str(e) or repr(e)
+                    errores.append((nombre_modo, msg))
+                    print(f"⚠️ Extracción modo '{nombre_modo}' falló ({msg[:180]})", flush=True)
+                    if usa_cookies and any(k in msg.lower() for k in ("page needs to be reloaded", "not a bot", "sign in")):
+                        marcar_cookies_invalidas("fallo en extracción autenticada")
+                finally:
+                    gc.collect()
 
-        for modo, msg in errores:
-            if modo == "pot_limpio":
-                raise RuntimeError(msg)
-        raise RuntimeError(errores[-1][1] if errores else "No se pudo extraer la información del audio.")
+            for modo, msg in errores:
+                if modo == "pot_limpio":
+                    raise RuntimeError(msg)
+            raise RuntimeError(errores[-1][1] if errores else "No se pudo extraer la información del audio.")
 
-    return await asyncio.wait_for(asyncio.to_thread(extraer), timeout=30.0)
+    return await asyncio.wait_for(asyncio.to_thread(extraer), timeout=40.0)
 
 
 # =========================================================
