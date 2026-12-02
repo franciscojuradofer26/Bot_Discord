@@ -63,6 +63,7 @@ def diagnostico():
         "pot_cli_disponible": uyt.POT_ACTIVO,
         "cookies_cargadas": uyt.HAY_COOKIES,
         "cookies_sesion_activa": uyt.cookies_activas(),
+        "impersonate_activo": uyt.IMPERSONATE_CHROME is not None,
         "clientes_voz_activos": len(_bot_ref.voice_clients) if _bot_ref else 0,
     }
 
@@ -70,6 +71,9 @@ def diagnostico():
         import asyncio
         from cogs.musica import resolver_cancion, extraer_info, crear_fuente_audio
         vid_test = request.args.get("q", "1hFiGfJM3L4")
+        prev_debug = uyt.MODO_DEBUG
+        if request.args.get("debug") == "1":
+            uyt.MODO_DEBUG = True
         url_res = None
         try:
             url_res, titulo_res = asyncio.run(resolver_cancion(vid_test))
@@ -98,6 +102,8 @@ def diagnostico():
                 "url_resuelta": url_res,
                 "error": (str(e) or repr(e))[:500],
             }
+        finally:
+            uyt.MODO_DEBUG = prev_debug
 
     return jsonify(datos)
 

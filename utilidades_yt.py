@@ -28,6 +28,13 @@ if os.path.isdir(RUTA_BGUTIL_PLUGIN) and RUTA_BGUTIL_PLUGIN not in sys.path:
 
 import yt_dlp
 
+try:
+    import curl_cffi  # noqa: F401
+    from yt_dlp.networking.impersonate import ImpersonateTarget
+    IMPERSONATE_CHROME = ImpersonateTarget('chrome')
+except Exception:
+    IMPERSONATE_CHROME = None
+
 # Rutas de binarios locales instalados en build.sh
 RUTA_DENO_LOCAL = os.path.join(DIRECTORIO_BASE, ".deno", "bin", "deno.exe" if os.name == 'nt' else "deno")
 RUTA_BGUTIL_LOCAL = os.path.join(DIRECTORIO_BASE, ".bgutil", "bgutil-pot.exe" if os.name == 'nt' else "bgutil-pot")
@@ -570,6 +577,8 @@ def _base_opciones() -> dict:
         'socket_timeout': 12,
         'logger': _LoggerYTDLP(),
     }
+    if IMPERSONATE_CHROME is not None:
+        opciones['impersonate'] = IMPERSONATE_CHROME
     if JS_TIPO and JS_PATH:
         opciones['js_runtimes'] = {JS_TIPO: {'path': JS_PATH}}
     return opciones
@@ -586,12 +595,14 @@ def opciones_yt(usar_cookies: bool | None = None, **extra) -> dict:
 
     if con_cookies:
         opciones['cookiefile'] = ARCHIVO_COOKIES
-        extractor_youtube['player_client'] = ['web_creator', 'mweb', 'web_embedded', 'web_safari', 'web']
+        extractor_youtube['player_client'] = ['tv_samsung', 'web_creator', 'mweb', 'web_embedded', 'web_safari', 'web']
         if POT_ACTIVO:
             extractor_args['youtubepot-bgutilhttp'] = {'base_url': [f'http://127.0.0.1:{PUERTO_POT}']}
     else:
         opciones['extractor_retries'] = 0
-        extractor_youtube['player_client'] = ['visionos', 'ios_producer']
+        extractor_youtube['player_client'] = ['visionos', 'ios_producer', 'tv_simply']
+        if POT_ACTIVO:
+            extractor_args['youtubepot-bgutilhttp'] = {'base_url': [f'http://127.0.0.1:{PUERTO_POT}']}
 
     opciones['extractor_args'] = extractor_args
     opciones.update(extra)
