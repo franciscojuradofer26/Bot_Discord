@@ -9,6 +9,14 @@ pip install --no-cache-dir -U -r requirements.txt
 echo "Compilando yt-dlp (master) con lazy_extractors..."
 rm -rf /tmp/yt-dlp
 git clone --depth 1 https://github.com/yt-dlp/yt-dlp.git /tmp/yt-dlp
+python - << 'EOF'
+p = '/tmp/yt-dlp/yt_dlp/extractor/youtube/_video.py'
+t = open(p, encoding='utf-8').read()
+old = "        # TODO: Remove the line below when player JS variant `tcl` support is solved\n        skipped.add('player_response')\n"
+assert old in t, "No se encontro bloque skipped.add('player_response') esperado"
+open(p, 'w', encoding='utf-8').write(t.replace(old, ''))
+print("Parche _skipped_webpage_data aplicado correctamente.")
+EOF
 (cd /tmp/yt-dlp && python devscripts/make_lazy_extractors.py)
 pip install --no-cache-dir --no-deps /tmp/yt-dlp
 rm -rf /tmp/yt-dlp

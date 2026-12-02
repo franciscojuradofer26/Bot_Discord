@@ -18,6 +18,7 @@ from discord import app_commands
 
 from utilidades_yt import (
     opciones_yt,
+    opciones_yt_web_cookies,
     opciones_yt_fallback,
     obtener_cadena_cookies,
     cookies_activas,
@@ -284,7 +285,8 @@ async def extraer_info(url: str) -> dict:
         with _LOCK_EXTRACCION:
             intentos = []
             if cookies_activas():
-                intentos.append(("autenticado", True, opciones_yt(usar_cookies=True)))
+                intentos.append(("safari_webpage", True, opciones_yt(usar_cookies=True)))
+                intentos.append(("web_webpage", True, opciones_yt_web_cookies()))
             intentos.append(("pot_limpio", False, opciones_yt(usar_cookies=False)))
 
             errores = []

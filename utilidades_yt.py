@@ -32,8 +32,10 @@ try:
     import curl_cffi  # noqa: F401
     from yt_dlp.networking.impersonate import ImpersonateTarget
     IMPERSONATE_CHROME = ImpersonateTarget('chrome')
+    IMPERSONATE_SAFARI = ImpersonateTarget('safari')
 except Exception:
     IMPERSONATE_CHROME = None
+    IMPERSONATE_SAFARI = None
 
 # Rutas de binarios locales instalados en build.sh
 RUTA_DENO_LOCAL = os.path.join(DIRECTORIO_BASE, ".deno", "bin", "deno.exe" if os.name == 'nt' else "deno")
@@ -595,15 +597,43 @@ def opciones_yt(usar_cookies: bool | None = None, **extra) -> dict:
 
     if con_cookies:
         opciones['cookiefile'] = ARCHIVO_COOKIES
-        extractor_youtube['player_client'] = ['tv_samsung', 'web_creator', 'mweb', 'web_embedded', 'web_safari', 'web']
+        if IMPERSONATE_SAFARI is not None:
+            opciones['impersonate'] = IMPERSONATE_SAFARI
+        # Usa ytInitialPlayerResponse embebido en GET /watch con Safari UA (HLS + HTTPS + PO Token local sin tocar POST /youtubei/v1/player)
+        extractor_youtube['webpage_client'] = ['web_safari']
+        extractor_youtube['player_client'] = ['web_safari']
+        extractor_youtube['player_js_variant'] = ['actual']
         if POT_ACTIVO:
             extractor_args['youtubepot-bgutilhttp'] = {'base_url': [f'http://127.0.0.1:{PUERTO_POT}']}
     else:
         opciones['extractor_retries'] = 0
-        extractor_youtube['player_client'] = ['visionos', 'ios_producer', 'tv_simply']
+        extractor_youtube['webpage_client'] = ['web_safari']
+        extractor_youtube['player_client'] = ['web_safari', 'visionos']
+        extractor_youtube['player_js_variant'] = ['actual']
         if POT_ACTIVO:
             extractor_args['youtubepot-bgutilhttp'] = {'base_url': [f'http://127.0.0.1:{PUERTO_POT}']}
 
+    opciones['extractor_args'] = extractor_args
+    opciones.update(extra)
+    return opciones
+
+
+def opciones_yt_web_cookies(**extra) -> dict:
+    """Segundo intento autenticado leyendo ytInitialPlayerResponse con cliente web Chrome + PO Token."""
+    opciones = _base_opciones()
+    opciones['extractor_retries'] = 0
+    if cookies_activas():
+        opciones['cookiefile'] = ARCHIVO_COOKIES
+    extractor_args = {
+        'youtube': {
+            'webpage_client': ['web'],
+            'player_client': ['web'],
+            'player_js_variant': ['actual'],
+            'formats': ['duplicate'],
+        }
+    }
+    if POT_ACTIVO:
+        extractor_args['youtubepot-bgutilhttp'] = {'base_url': [f'http://127.0.0.1:{PUERTO_POT}']}
     opciones['extractor_args'] = extractor_args
     opciones.update(extra)
     return opciones
