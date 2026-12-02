@@ -590,28 +590,25 @@ def opciones_yt(usar_cookies: bool | None = None, **extra) -> dict:
         if POT_ACTIVO:
             extractor_args['youtubepot-bgutilhttp'] = {'base_url': [f'http://127.0.0.1:{PUERTO_POT}']}
     else:
-        # En datacenters www.youtube.com bloquea con 403; usamos el gateway móvil nativo youtubei.googleapis.com
+        opciones['extractor_retries'] = 0
         extractor_youtube['player_client'] = ['visionos', 'ios_producer']
-        extractor_youtube['player_skip'] = ['webpage', 'configs']
-        extractor_youtube['innertube_host'] = ['youtubei.googleapis.com']
 
     opciones['extractor_args'] = extractor_args
     opciones.update(extra)
     return opciones
 
 
-def opciones_yt_fallback(host: str = 'music.youtube.com', **extra) -> dict:
+def opciones_yt_fallback(**extra) -> dict:
     opciones = _base_opciones()
-    extractor_youtube = {
-        'player_client': ['visionos', 'ios_producer', 'tv_simply'],
-        'formats': ['duplicate'],
+    opciones['extractor_retries'] = 0
+    extractor_args = {
+        'youtube': {
+            'player_client': ['visionos', 'ios_producer'],
+            'player_skip': ['webpage', 'configs'],
+            'innertube_host': ['youtubei.googleapis.com'],
+            'formats': ['duplicate'],
+        }
     }
-    if host != 'www.youtube.com':
-        extractor_youtube['player_skip'] = ['webpage', 'configs']
-        extractor_youtube['innertube_host'] = [host]
-    extractor_args = {'youtube': extractor_youtube}
-    if POT_ACTIVO and host == 'www.youtube.com':
-        extractor_args['youtubepot-bgutilhttp'] = {'base_url': [f'http://127.0.0.1:{PUERTO_POT}']}
     opciones['extractor_args'] = extractor_args
     opciones.update(extra)
     return opciones

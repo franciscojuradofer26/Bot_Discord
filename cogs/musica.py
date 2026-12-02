@@ -285,22 +285,22 @@ async def extraer_info(url: str) -> dict:
             intentos = []
             if cookies_activas():
                 intentos.append(("autenticado", True, opciones_yt(usar_cookies=True)))
-            intentos.append(("googleapis_directo", False, opciones_yt(usar_cookies=False)))
-            intentos.append(("ytmusic_directo", False, opciones_yt_fallback('music.youtube.com')))
-            intentos.append(("pot_limpio", False, opciones_yt_fallback('www.youtube.com')))
+            intentos.append(("pot_limpio", False, opciones_yt(usar_cookies=False)))
 
             errores = []
             for nombre_modo, usa_cookies, opts in intentos:
                 try:
                     compacto = None
-                    with yt_dlp.YoutubeDL(opts) as ydl:
-                        bruto = _desempaquetar_entrada(ydl.extract_info(url, download=False))
-                        if bruto:
-                            compacto = _compactar_info(bruto, usa_cookies, nombre_modo)
-                            del bruto
-                    if compacto:
+                    try:
+                        with yt_dlp.YoutubeDL(opts) as ydl:
+                            bruto = _desempaquetar_entrada(ydl.extract_info(url, download=False))
+                            if bruto:
+                                compacto = _compactar_info(bruto, usa_cookies, nombre_modo)
+                                del bruto
+                    finally:
                         if usa_cookies and cookies_activas():
                             sincronizar_cookies_disco()
+                    if compacto:
                         gc.collect()
                         return compacto
                 except Exception as e:
@@ -553,9 +553,13 @@ class Musica(commands.Cog):
         def extraer_pl():
             for usar_ck in ([True, False] if cookies_activas() else [False]):
                 try:
-                    opts = opciones_yt(usar_cookies=usar_ck, extract_flat='in_playlist', noplaylist=False)
-                    with yt_dlp.YoutubeDL(opts) as ydl:
-                        return ydl.extract_info(url_pl, download=False)
+                    opts = opciones_yt(usar_cookies=usar_ck, extract_flat='in_playlist', noplaylist=False, check_formats=False)
+                    try:
+                        with yt_dlp.YoutubeDL(opts) as ydl:
+                            return ydl.extract_info(url_pl, download=False)
+                    finally:
+                        if usar_ck and cookies_activas():
+                            sincronizar_cookies_disco()
                 except Exception as e:
                     if usar_ck:
                         marcar_cookies_invalidas("fallo leyendo playlist")
