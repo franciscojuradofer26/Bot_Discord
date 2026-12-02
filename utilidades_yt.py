@@ -560,13 +560,14 @@ def _base_opciones() -> dict:
     opciones = {
         'format': FORMATO_AUDIO_OPTIMO,
         'check_formats': 'selected',
+        'extractor_retries': 1,
         'noplaylist': True,
         'quiet': not MODO_DEBUG,
         'verbose': MODO_DEBUG,
         'no_warnings': False,
         'default_search': 'ytsearch',
         'remote_components': ['ejs:github'],
-        'socket_timeout': 15,
+        'socket_timeout': 12,
         'logger': _LoggerYTDLP(),
     }
     if JS_TIPO and JS_PATH:
@@ -585,31 +586,32 @@ def opciones_yt(usar_cookies: bool | None = None, **extra) -> dict:
 
     if con_cookies:
         opciones['cookiefile'] = ARCHIVO_COOKIES
-        # Clientes autenticados con soporte GVS PO Token + HLS Safari (sin fetch_pot='always' para no enviar PLAYER POT inválido)
         extractor_youtube['player_client'] = ['web_creator', 'mweb', 'web_embedded', 'web_safari', 'web']
-    else:
         if POT_ACTIVO:
-            extractor_youtube['player_client'] = ['visionos', 'ios_producer', 'tv_simply']
-        else:
-            extractor_youtube['player_client'] = ['visionos', 'ios_producer']
-
-    if POT_ACTIVO:
-        extractor_args['youtubepot-bgutilhttp'] = {'base_url': [f'http://127.0.0.1:{PUERTO_POT}']}
+            extractor_args['youtubepot-bgutilhttp'] = {'base_url': [f'http://127.0.0.1:{PUERTO_POT}']}
+    else:
+        # En datacenters www.youtube.com bloquea con 403; usamos el gateway móvil nativo youtubei.googleapis.com
+        extractor_youtube['player_client'] = ['visionos', 'ios_producer']
+        extractor_youtube['player_skip'] = ['webpage', 'configs']
+        extractor_youtube['innertube_host'] = ['youtubei.googleapis.com']
 
     opciones['extractor_args'] = extractor_args
     opciones.update(extra)
     return opciones
 
 
-def opciones_yt_fallback(**extra) -> dict:
+def opciones_yt_fallback(host: str = 'music.youtube.com', **extra) -> dict:
     opciones = _base_opciones()
-    extractor_args = {
-        'youtube': {
-            'player_client': ['visionos', 'ios_producer'],
-            'player_skip': ['webpage'],
-            'formats': ['duplicate'],
-        }
+    extractor_youtube = {
+        'player_client': ['visionos', 'ios_producer', 'tv_simply'],
+        'formats': ['duplicate'],
     }
+    if host != 'www.youtube.com':
+        extractor_youtube['player_skip'] = ['webpage', 'configs']
+        extractor_youtube['innertube_host'] = [host]
+    extractor_args = {'youtube': extractor_youtube}
+    if POT_ACTIVO and host == 'www.youtube.com':
+        extractor_args['youtubepot-bgutilhttp'] = {'base_url': [f'http://127.0.0.1:{PUERTO_POT}']}
     opciones['extractor_args'] = extractor_args
     opciones.update(extra)
     return opciones

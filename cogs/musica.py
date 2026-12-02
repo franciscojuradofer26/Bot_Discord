@@ -285,8 +285,9 @@ async def extraer_info(url: str) -> dict:
             intentos = []
             if cookies_activas():
                 intentos.append(("autenticado", True, opciones_yt(usar_cookies=True)))
-            intentos.append(("pot_limpio", False, opciones_yt(usar_cookies=False)))
-            intentos.append(("apple_directo", False, opciones_yt_fallback()))
+            intentos.append(("googleapis_directo", False, opciones_yt(usar_cookies=False)))
+            intentos.append(("ytmusic_directo", False, opciones_yt_fallback('music.youtube.com')))
+            intentos.append(("pot_limpio", False, opciones_yt_fallback('www.youtube.com')))
 
             errores = []
             for nombre_modo, usa_cookies, opts in intentos:
